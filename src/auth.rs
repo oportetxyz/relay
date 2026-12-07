@@ -20,6 +20,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::config::Audience;
 use alloy::primitives::Address;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -150,8 +151,8 @@ pub struct JwksCache {
     client: reqwest::Client,
     jwks_url: String,
     keys: std::sync::Arc<RwLock<HashMap<String, VerifyingKey>>>,
-    /// The `aud` a token must carry; `None` checks no audience.
-    audience: Option<String>,
+    /// The `aud` a token must carry (any one of a list); `None` checks no audience.
+    audience: Option<Audience>,
 }
 
 impl JwksCache {
@@ -166,8 +167,8 @@ impl JwksCache {
         }
     }
 
-    /// Requires every token to name `audience` in its `aud` claim, when set.
-    pub fn with_audience(mut self, audience: Option<String>) -> Self {
+    /// Requires every token to name `audience` (any one of a list) in its `aud` claim, when set.
+    pub fn with_audience(mut self, audience: Option<Audience>) -> Self {
         self.audience = audience;
         self
     }
@@ -206,7 +207,7 @@ impl JwksCache {
             return None;
         }
         if let Some(expected) = &self.audience
-            && !names_audience(&payload.aud, expected)
+            && !expected.values().iter().any(|expected| names_audience(&payload.aud, expected))
         {
             debug!("jwt: wrong audience");
             return None;
@@ -479,6 +480,23 @@ mod tests {
             Some(serde_json::json!("https://relay/")),
             Some(serde_json::json!(7)),
         ] {
+            let token = jwt_with_audience(&sk, aud);
+            assert!(cache.verify(&token).await.is_none());
+        }
+    }
+
+    // Set to a list, a token naming any entry passes (here the second); one naming none is refused.
+    #[tokio::test]
+    async fn with_an_audience_list_a_token_must_name_one() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let cache = preloaded_cache("kid-1", sk.verifying_key()).await.with_audience(Some(
+            Audience::Many(vec!["onramp-relay".into(), "https://relay".into()]),
+        ));
+        for aud in [serde_json::json!("https://relay"), serde_json::json!(["x", "https://relay"])] {
+            let token = jwt_with_audience(&sk, Some(aud));
+            assert_eq!(cache.verify(&token).await.as_deref(), Some("user-123"));
+        }
+        for aud in [None, Some(serde_json::json!("https://elsewhere"))] {
             let token = jwt_with_audience(&sk, aud);
             assert!(cache.verify(&token).await.is_none());
         }
