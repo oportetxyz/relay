@@ -624,9 +624,20 @@ async fn test_delegation_auto_upgrade_with_stored_account() -> eyre::Result<()> 
 /// Test that delegation upgrade is automatically added when EOA has legacy delegation
 #[tokio::test]
 async fn test_delegation_auto_upgrade() -> eyre::Result<()> {
+    delegation_auto_upgrade_with(KeyType::Secp256k1).await
+}
+
+/// An admin passkey, the key a phone account signs with, may make the upgrade self-call, so
+/// its bundle on a legacy delegation carries the upgrade and ends on the current one.
+#[tokio::test]
+async fn test_delegation_auto_upgrade_with_admin_passkey() -> eyre::Result<()> {
+    delegation_auto_upgrade_with(KeyType::WebAuthnP256).await
+}
+
+async fn delegation_auto_upgrade_with(key_type: KeyType) -> eyre::Result<()> {
     let env = Environment::setup().await.unwrap();
 
-    let admin_key = KeyWith712Signer::random_admin(KeyType::Secp256k1)?.unwrap();
+    let admin_key = KeyWith712Signer::random_admin(key_type)?.unwrap();
     upgrade_account_eagerly(&env, &[admin_key.to_authorized()], &admin_key, AuthKind::Auth).await?;
     let chain_capabilities = &env.relay_endpoint.get_capabilities(None).await?.0[&env.chain_id()];
 
