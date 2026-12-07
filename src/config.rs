@@ -182,6 +182,10 @@ pub struct AuthConfig {
     /// without the claim is refused too, and the dev hatch has no token to check. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enforce_wallet_claim: bool,
+    /// The `aud` every bearer token must name (as its one audience or one in its list).
+    /// `None` (default) checks no audience, as before the setting existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
 }
 
 impl RelayConfig {

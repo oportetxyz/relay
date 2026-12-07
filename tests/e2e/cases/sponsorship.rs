@@ -472,6 +472,7 @@ async fn books_the_subject_bound_at_prepare() -> eyre::Result<()> {
         dev_api_key: Some(DEV_KEY.to_string()),
         dev_subject: None,
         enforce_wallet_claim: false,
+        audience: None,
     });
     let key = account(&mut env, sponsorship).await?;
     mint_erc20s(&[env.erc20], &[env.eoa.address()], env.provider()).await?;
@@ -965,6 +966,7 @@ async fn the_reported_quota_leaves_out_what_is_held() -> eyre::Result<()> {
         dev_api_key: Some(DEV_KEY.to_string()),
         dev_subject: None,
         enforce_wallet_claim: false,
+        audience: None,
     });
     let key = account(&mut env, sponsorship).await?;
     mint_erc20s(&[env.erc20], &[env.eoa.address()], env.provider()).await?;
@@ -1061,6 +1063,7 @@ pub(super) fn token_auth(jwks_url: String, enforce_wallet_claim: bool) -> AuthCo
         dev_api_key: Some(TOKEN_DEV_KEY.to_string()),
         dev_subject: None,
         enforce_wallet_claim,
+        audience: None,
     }
 }
 

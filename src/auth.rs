@@ -89,6 +89,19 @@ struct JwtHeader {
 struct JwtPayload {
     sub: String,
     exp: i64,
+    /// Kept loose, so a token whose `aud` has an odd shape still verifies when no audience
+    /// is configured, as it did before the check existed.
+    #[serde(default)]
+    aud: serde_json::Value,
+}
+
+/// Whether a token's `aud` names `expected`: RFC 7519 lets it be one string or a list.
+fn names_audience(aud: &serde_json::Value, expected: &str) -> bool {
+    match aud {
+        serde_json::Value::String(aud) => aud == expected,
+        serde_json::Value::Array(auds) => auds.iter().any(|aud| aud.as_str() == Some(expected)),
+        _ => false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -137,6 +150,8 @@ pub struct JwksCache {
     client: reqwest::Client,
     jwks_url: String,
     keys: std::sync::Arc<RwLock<HashMap<String, VerifyingKey>>>,
+    /// The `aud` a token must carry; `None` checks no audience.
+    audience: Option<String>,
 }
 
 impl JwksCache {
@@ -147,12 +162,19 @@ impl JwksCache {
             client: reqwest::Client::new(),
             jwks_url,
             keys: std::sync::Arc::new(RwLock::new(HashMap::new())),
+            audience: None,
         }
     }
 
+    /// Requires every token to name `audience` in its `aud` claim, when set.
+    pub fn with_audience(mut self, audience: Option<String>) -> Self {
+        self.audience = audience;
+        self
+    }
+
     /// Verify a bearer token, returning the `sub` claim on success. Fail-closed:
-    /// any malformed segment, unknown key, bad signature, or expired token
-    /// yields `None`.
+    /// any malformed segment, unknown key, bad signature, expired token, or (when an
+    /// audience is configured) a token not naming it yields `None`.
     pub async fn verify(&self, token: &str) -> Option<String> {
         let mut parts = token.split('.');
         let header_b64 = parts.next()?;
@@ -181,6 +203,12 @@ impl JwksCache {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
         if payload.exp <= now {
             debug!("jwt: expired");
+            return None;
+        }
+        if let Some(expected) = &self.audience
+            && !names_audience(&payload.aud, expected)
+        {
+            debug!("jwt: wrong audience");
             return None;
         }
 
@@ -406,6 +434,54 @@ mod tests {
         let cache = preloaded_cache("kid-1", other.verifying_key()).await;
         let token = make_jwt(&signer, "kid-1", "user-123", 32_503_680_000);
         assert!(cache.verify(&token).await.is_none());
+    }
+
+    /// A token for `user-123` signed by `sk`, with `aud` as its audience claim when given.
+    fn jwt_with_audience(sk: &SigningKey, aud: Option<serde_json::Value>) -> String {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","kid":"kid-1"}"#);
+        let mut payload = serde_json::json!({ "sub": "user-123", "exp": 32_503_680_000i64 });
+        if let Some(aud) = aud {
+            payload["aud"] = aud;
+        }
+        let input = format!("{header}.{}", URL_SAFE_NO_PAD.encode(payload.to_string()));
+        let signature = sk.sign(input.as_bytes()).to_bytes();
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
+    }
+
+    // Unset, no audience is checked: a token with any `aud`, or none, verifies as before.
+    #[tokio::test]
+    async fn without_an_audience_any_token_verifies() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let cache = preloaded_cache("kid-1", sk.verifying_key()).await;
+        let auds = ["https://elsewhere".into(), serde_json::json!([]), serde_json::json!(7)];
+        for aud in std::iter::once(None).chain(auds.map(Some)) {
+            let token = jwt_with_audience(&sk, aud);
+            assert_eq!(cache.verify(&token).await.as_deref(), Some("user-123"));
+        }
+    }
+
+    // Set, a token must name the audience, as its one `aud` or one in a list; a token with
+    // another audience, none, or a malformed one is refused.
+    #[tokio::test]
+    async fn with_an_audience_a_token_must_name_it() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let cache = preloaded_cache("kid-1", sk.verifying_key())
+            .await
+            .with_audience(Some("https://relay".into()));
+        for aud in [serde_json::json!("https://relay"), serde_json::json!(["x", "https://relay"])] {
+            let token = jwt_with_audience(&sk, Some(aud));
+            assert_eq!(cache.verify(&token).await.as_deref(), Some("user-123"));
+        }
+        for aud in [
+            None,
+            Some(serde_json::json!("https://elsewhere")),
+            Some(serde_json::json!(["https://elsewhere"])),
+            Some(serde_json::json!("https://relay/")),
+            Some(serde_json::json!(7)),
+        ] {
+            let token = jwt_with_audience(&sk, aud);
+            assert!(cache.verify(&token).await.is_none());
+        }
     }
 
     /// A signed token with `wallets` as its claim.
