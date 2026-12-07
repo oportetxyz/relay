@@ -83,7 +83,8 @@ pub struct SponsorshipConfig {
     /// Off by default: agent requests then count as the user's, as before.
     #[serde(default)]
     pub agent_quota: bool,
-    /// Each agent's cap over the window (wei). Unset means `per_user_wei`.
+    /// Each agent's cap over the window (wei). Unset means `per_user_wei`. The cap is per agent,
+    /// with no total per user: a user with N linked agents has N of these, so size it for that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_agent_wei: Option<U256>,
 }
