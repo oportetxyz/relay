@@ -20,6 +20,9 @@ use crate::{
     },
 };
 
+/// Starts the subject of an agent's own quota (see [`SponsorshipEvaluator::quota_user`]).
+const AGENT_SUBJECT_PREFIX: &str = "agent:";
+
 /// Evaluates gas-sponsorship policy against the usage ledger.
 #[derive(Debug, Clone)]
 pub struct SponsorshipEvaluator {
@@ -42,6 +45,36 @@ impl SponsorshipEvaluator {
     /// Effective policy for `chain_id` (base merged with per-chain overrides).
     fn config_for(&self, chain_id: ChainId) -> SponsorshipConfig {
         self.base.resolve(chain_id, &self.per_chain)
+    }
+
+    /// The user id the quota counts against on `chain_id`: the verified `sub`, or for an
+    /// agent (a verified `azp`) under a policy with `agent_quota`, the user and agent
+    /// client together, so each agent of each user has a quota apart from the user's.
+    pub fn quota_user(
+        &self,
+        user_id: Option<&str>,
+        agent: Option<&str>,
+        chain_id: ChainId,
+    ) -> Option<String> {
+        let user = user_id?;
+        match agent {
+            // why Debug: it quotes and escapes both parts, so no two pairs make one subject.
+            Some(agent) if self.config_for(chain_id).agent_quota => {
+                Some(format!("{AGENT_SUBJECT_PREFIX}{user:?}:{agent:?}"))
+            }
+            _ => Some(user.to_owned()),
+        }
+    }
+
+    /// The cap for `subject`: its override, else the agent or the user cap by its kind.
+    fn cap(cfg: &SponsorshipConfig, subject: &str) -> U256 {
+        if let Some(&cap) = cfg.quota_overrides.get(subject) {
+            return U256::from(cap);
+        }
+        if subject.starts_with(AGENT_SUBJECT_PREFIX) {
+            return cfg.per_agent_wei.unwrap_or(cfg.per_user_wei);
+        }
+        cfg.per_user_wei
     }
 
     /// The identity the per-user quota counts against, per policy. `None` means
@@ -144,8 +177,7 @@ impl SponsorshipEvaluator {
             warn!(%eoa, chain_id, "sponsorship denied: quota_key=user but no verified userId");
             return Ok(false);
         };
-        let cap =
-            cfg.quota_overrides.get(&subject).copied().map(U256::from).unwrap_or(cfg.per_user_wei);
+        let cap = Self::cap(&cfg, &subject);
         let spent =
             self.storage.sponsored_wei_in_window(&subject, chain_id, cfg.window_hours).await?;
         if spent >= cap {
@@ -186,8 +218,7 @@ impl SponsorshipEvaluator {
             let (quota_cap, breaker_cap) = if cfg.sponsor_all {
                 (U256::MAX, U256::MAX)
             } else {
-                let cap = cfg.quota_overrides.get(subject.as_str()).copied().map(U256::from);
-                (cap.unwrap_or(cfg.per_user_wei), cfg.circuit_breaker_wei)
+                (Self::cap(&cfg, subject.as_str()), cfg.circuit_breaker_wei)
             };
             holds.push(SponsorshipHold {
                 digest,
@@ -222,8 +253,7 @@ impl SponsorshipEvaluator {
         };
         let Some(subject) = subject else { return Ok(None) };
 
-        let cap =
-            cfg.quota_overrides.get(&subject).copied().map(U256::from).unwrap_or(cfg.per_user_wei);
+        let cap = Self::cap(&cfg, &subject);
         let spent =
             self.storage.sponsored_wei_in_window(&subject, chain_id, cfg.window_hours).await?;
         let held = self.storage.held_sponsorship_wei(&subject, chain_id).await?;
@@ -649,6 +679,111 @@ mod tests {
         seed(&storage, "user-a", CHAIN, U256::from(600_000_000_000_000_000u128)).await;
         seed(&storage, "user-b", CHAIN, U256::from(600_000_000_000_000_000u128)).await;
         assert!(!eval.is_sponsored(EOA, Some(DEV_SUB), &[call_to(TARGET)], CHAIN).await.unwrap());
+    }
+
+    /// The user mode policy with agents on quotas of their own, each capped at `agent_cap`.
+    fn agent_mode(agent_cap: Option<u128>) -> (SponsorshipEvaluator, RelayStorage) {
+        let mut cfg = user_mode_cfg();
+        cfg.agent_quota = true;
+        cfg.per_agent_wei = agent_cap.map(U256::from);
+        evaluator(cfg)
+    }
+
+    const USER: &str = "user-1";
+    const AGENT: &str = "onramp-mcp";
+
+    // An agent spends from its own quota and the phone from the user's, each to its own cap,
+    // and neither moves the other.
+    #[tokio::test]
+    async fn phone_and_agent_count_apart() {
+        let (eval, storage) = agent_mode(None);
+        let calls = [call_to(TARGET)];
+        let cap = user_mode_cfg().per_user_wei;
+        let agent = eval.quota_user(Some(USER), Some(AGENT), CHAIN).unwrap();
+        assert_ne!(agent, USER);
+
+        seed(&storage, &agent, CHAIN, cap).await;
+        assert!(!eval.is_sponsored(EOA, Some(&agent), &calls, CHAIN).await.unwrap());
+        assert!(eval.is_sponsored(EOA, Some(USER), &calls, CHAIN).await.unwrap());
+
+        let (eval, storage) = agent_mode(None);
+        seed(&storage, USER, CHAIN, cap).await;
+        assert!(!eval.is_sponsored(EOA, Some(USER), &calls, CHAIN).await.unwrap());
+        assert!(eval.is_sponsored(EOA, Some(&agent), &calls, CHAIN).await.unwrap());
+    }
+
+    // Unset, an agent's cap is the user's; set, it is the agent's own, in the decision, the
+    // hold and the status alike. The breaker still counts an agent's spend.
+    #[tokio::test]
+    async fn an_agent_has_its_own_cap_under_the_breaker() {
+        let (eval, _) = agent_mode(None);
+        let agent = eval.quota_user(Some(USER), Some(AGENT), CHAIN).unwrap();
+        let status = eval.quota_status(None, Some(&agent), CHAIN).await.unwrap().unwrap();
+        assert_eq!(status.cap_wei, user_mode_cfg().per_user_wei);
+
+        let (eval, storage) = agent_mode(Some(1_000));
+        let until = Utc::now() + chrono::TimeDelta::minutes(1);
+        let status = eval.quota_status(None, Some(&agent), CHAIN).await.unwrap().unwrap();
+        assert_eq!(status.cap_wei, U256::from(1_000));
+        let over = |subject: &str| (QuotaSubject::new(subject), [cost(1_001)]);
+        let (subject, costs) = over(&agent);
+        assert!(!eval.hold(B256::random(), &subject, costs, false, until).await.unwrap());
+        let (subject, costs) = over(USER);
+        assert!(eval.hold(B256::random(), &subject, costs, false, until).await.unwrap());
+
+        seed(&storage, &agent, CHAIN, U256::from(1_000)).await;
+        assert!(!eval.is_sponsored(EOA, Some(&agent), &[call_to(TARGET)], CHAIN).await.unwrap());
+        let status = eval.quota_status(None, Some(USER), CHAIN).await.unwrap().unwrap();
+        assert_eq!(status.breaker.spent_wei, U256::from(1_000));
+    }
+
+    // Two agents of one user, and one agent of two users, each have a quota of their own.
+    #[tokio::test]
+    async fn two_agents_of_one_user_count_apart() {
+        let (eval, storage) = agent_mode(Some(1_000));
+        let calls = [call_to(TARGET)];
+        let first = eval.quota_user(Some(USER), Some(AGENT), CHAIN).unwrap();
+        let second = eval.quota_user(Some(USER), Some("other-agent"), CHAIN).unwrap();
+        let other_user = eval.quota_user(Some("user-2"), Some(AGENT), CHAIN).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, other_user);
+
+        seed(&storage, &first, CHAIN, U256::from(1_000)).await;
+        assert!(!eval.is_sponsored(EOA, Some(&first), &calls, CHAIN).await.unwrap());
+        assert!(eval.is_sponsored(EOA, Some(&second), &calls, CHAIN).await.unwrap());
+        assert!(eval.is_sponsored(EOA, Some(&other_user), &calls, CHAIN).await.unwrap());
+    }
+
+    // No agent, or no policy for agents, leaves the subject the verified user as before, so
+    // an agent then spends the user's own quota. No verified user has no subject either way.
+    #[tokio::test]
+    async fn without_the_marker_or_the_policy_the_user_counts() {
+        let (on, _) = agent_mode(None);
+        assert_eq!(on.quota_user(Some(USER), None, CHAIN).as_deref(), Some(USER));
+        assert_eq!(on.quota_user(None, Some(AGENT), CHAIN), None);
+
+        let (off, storage) = evaluator(user_mode_cfg());
+        assert_eq!(off.quota_user(Some(USER), Some(AGENT), CHAIN).as_deref(), Some(USER));
+        seed(&storage, USER, CHAIN, user_mode_cfg().per_user_wei).await;
+        let agent = off.quota_user(Some(USER), Some(AGENT), CHAIN).unwrap();
+        assert!(!off.is_sponsored(EOA, Some(&agent), &[call_to(TARGET)], CHAIN).await.unwrap());
+    }
+
+    // A config written before agent quotas leaves them off, on every chain.
+    #[test]
+    fn a_config_without_agent_fields_leaves_agent_quotas_off() {
+        let cfg: SponsorshipConfig = serde_json::from_value(serde_json::json!({
+            "circuit_breaker_wei": "100",
+            "per_user_wei": "10",
+            "window_hours": 24,
+            "quota_key": "user",
+        }))
+        .unwrap();
+        let chain: ChainSponsorshipConfig =
+            serde_json::from_value(serde_json::json!({ "per_user_wei": "5" })).unwrap();
+        let resolved = cfg.resolve(CHAIN, &HashMap::from([(CHAIN, chain)]));
+        assert!(!cfg.agent_quota && !resolved.agent_quota);
+        assert_eq!(resolved.per_agent_wei, None);
     }
 
     // The status endpoint reports the same cap/spend the decision path

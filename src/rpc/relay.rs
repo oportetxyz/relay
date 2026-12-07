@@ -72,7 +72,7 @@ use tokio::try_join;
 use tracing::{Instrument, Level, debug, error, info, instrument, span, warn};
 
 use crate::{
-    auth::{TokenWallets, VerifiedSub},
+    auth::{TokenWallets, VerifiedAgent, VerifiedSub},
     chains::{Chain, Chains},
     config::{FeePayerConfig, QuoteConfig},
     error::{AuthError, KeysError, QuoteError, RelayError},
@@ -3103,9 +3103,13 @@ impl RelayApiServer for Relay {
         // Verified by the JWT auth layer (spawn.rs); absent when unauthenticated
         // or when no `auth` config is set, in which case quota falls back to
         // address-mode.
-        let user_id = ext.get::<VerifiedSub>().map(|sub| sub.0.as_str());
+        let user_id = self.inner.sponsorship.quota_user(
+            ext.get::<VerifiedSub>().map(|sub| sub.0.as_str()),
+            ext.get::<VerifiedAgent>().map(|agent| agent.0.as_str()),
+            request.chain_id,
+        );
         let wallets = ext.get::<TokenWallets>();
-        self.prepare_calls_inner(request, Caller { user_id, wallets }).await
+        self.prepare_calls_inner(request, Caller { user_id: user_id.as_deref(), wallets }).await
     }
 
     async fn prepare_upgrade_account(
@@ -3953,7 +3957,12 @@ impl RelayApiServer for Relay {
     ) -> RpcResult<ExecutePreCallsResponse> {
         let ExecutePreCallsParameters { address: eoa, chain_id } = parameters;
         tracing::Span::current().record("eth.chain_id", chain_id);
-        let user_id = ext.get::<VerifiedSub>().map(|sub| sub.0.as_str());
+        let quota_user = self.inner.sponsorship.quota_user(
+            ext.get::<VerifiedSub>().map(|sub| sub.0.as_str()),
+            ext.get::<VerifiedAgent>().map(|agent| agent.0.as_str()),
+            chain_id,
+        );
+        let user_id = quota_user.as_deref();
         if ext.get::<TokenWallets>().is_some_and(|wallets| !wallets.permits(eoa)) {
             return Err(RelayError::AddressNotInToken { eoa }.into());
         }
@@ -4124,9 +4133,11 @@ impl RelayApiServer for Relay {
             return Err(RelayError::ReadRequiresAuth.into());
         };
 
+        let agent = ext.get::<VerifiedAgent>().map(|agent| agent.0.as_str());
+        let user_id = self.inner.sponsorship.quota_user(Some(sub.0.as_str()), agent, chain_id);
         self.inner
             .sponsorship
-            .quota_status(account, Some(sub.0.as_str()), chain_id)
+            .quota_status(account, user_id.as_deref(), chain_id)
             .await
             .map_err(RelayError::from)?
             .ok_or_else(|| RelayError::QuotaNeedsAccount.into())
@@ -4136,7 +4147,7 @@ impl RelayApiServer for Relay {
 /// Who a request came from, as far as the auth layer could tell.
 #[derive(Debug, Clone, Copy)]
 struct Caller<'a> {
-    /// The verified user id.
+    /// The verified user id, or for an agent with a quota of its own, its quota subject.
     user_id: Option<&'a str>,
     /// The addresses the caller's token lists, when that is being enforced.
     wallets: Option<&'a TokenWallets>,

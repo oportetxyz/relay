@@ -1024,6 +1024,16 @@ pub(super) fn token(key: &ed25519_dalek::SigningKey, wallets: Option<serde_json:
     if let Some(wallets) = wallets {
         payload["wallets"] = wallets;
     }
+    signed(key, payload)
+}
+
+/// Signs a token for the same user that names `azp` as the agent client acting for them.
+fn agent_token(key: &ed25519_dalek::SigningKey, azp: &str) -> String {
+    signed(key, serde_json::json!({ "sub": "user-1", "exp": 32_503_680_000i64, "azp": azp }))
+}
+
+/// Signs `payload` as the auth server would.
+fn signed(key: &ed25519_dalek::SigningKey, payload: serde_json::Value) -> String {
     let header = serde_json::json!({ "alg": "EdDSA", "kid": TOKEN_KID });
     let input = format!(
         "{}.{}",
@@ -1167,5 +1177,31 @@ async fn a_quote_the_user_pays_for_needs_no_address_in_the_token() -> eyre::Resu
     let client = client_with(&env, &token(&signing, Some(serde_json::json!([]))))?;
 
     assert!(!charged(&prepare_through(&client, &env, &key).await?).is_zero());
+    Ok(())
+}
+
+/// What an agent's quote for `user-1` holds on the agent's own quota and on the user's.
+async fn agent_and_user_holds(agent_quota: bool) -> eyre::Result<(U256, U256)> {
+    let (env, key, signing) =
+        token_account(false, |policy| SponsorshipConfig { agent_quota, ..policy }).await?;
+    let client = client_with(&env, &agent_token(&signing, "onramp-mcp"))?;
+
+    assert!(charged(&prepare_through(&client, &env, &key).await?).is_zero());
+    Ok((held_for(&env, r#"agent:"user-1":"onramp-mcp""#).await?, held_for(&env, "user-1").await?))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_holds_on_its_own_quota() -> eyre::Result<()> {
+    let (agent, user) = agent_and_user_holds(true).await?;
+    assert!(!agent.is_zero());
+    assert_eq!(user, U256::ZERO);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_policy_an_agent_holds_on_the_users_quota() -> eyre::Result<()> {
+    let (agent, user) = agent_and_user_holds(false).await?;
+    assert_eq!(agent, U256::ZERO);
+    assert!(!user.is_zero());
     Ok(())
 }
