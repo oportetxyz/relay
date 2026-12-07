@@ -5,7 +5,7 @@
 //! successful send. The relay's own funder pays the on-chain gas; the user's
 //! intent payment is zeroed by the caller when this returns `true`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use alloy::primitives::{Address, B256, ChainId, FixedBytes, U256};
 use chrono::{DateTime, Utc};
@@ -104,6 +104,43 @@ impl SponsorshipEvaluator {
         Self::quota_subject(&self.config_for(chain_id), eoa, user_id).map(QuotaSubject::new)
     }
 
+    /// The subject a sponsored transaction on `chain_id` counts against, for a caller with a
+    /// verified `user_id` and maybe an `agent`, through that chain's policy alone.
+    pub fn subject_on(
+        &self,
+        eoa: Address,
+        user_id: Option<&str>,
+        agent: Option<&str>,
+        chain_id: ChainId,
+    ) -> Option<QuotaSubject> {
+        let user = self.quota_user(user_id, agent, chain_id);
+        self.resolve_quota_subject(eoa, user.as_deref(), chain_id)
+    }
+
+    /// The subjects a sponsored quote counts against: the request chain's, and each cost
+    /// chain's whose policy names another. A cost chain whose policy names none keeps the
+    /// request chain's, as every chain did before subjects were resolved per chain.
+    pub fn quote_subjects(
+        &self,
+        eoa: Address,
+        user_id: Option<&str>,
+        agent: Option<&str>,
+        request_chain: ChainId,
+        cost_chains: impl IntoIterator<Item = ChainId>,
+    ) -> Option<(QuotaSubject, Vec<(ChainId, QuotaSubject)>)> {
+        let main = self.subject_on(eoa, user_id, agent, request_chain)?;
+        let per_chain = cost_chains
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|chain_id| {
+                Some((chain_id, self.subject_on(eoa, user_id, agent, chain_id)?))
+            })
+            .filter(|(_, subject)| *subject != main)
+            .collect();
+        Some((main, per_chain))
+    }
+
     /// Target guard: whether every call lands on our sponsored contract set.
     /// A sponsored intent must have EVERY call target either a listed contract
     /// or a listed (contract, selector) pair. Empty call lists, or any call to
@@ -193,21 +230,20 @@ impl SponsorshipEvaluator {
     }
 
     /// Holds each sponsored transaction against the limits of its chain, until it settles at
-    /// landing or `expires_at` passes: its expected cost against the quota, and the most it
-    /// can cost against the breaker. All or nothing: false means at least one is too big or
-    /// does not fit, and nothing was held.
+    /// landing or `expires_at` passes: its expected cost against its subject's quota, and the
+    /// most it can cost against the breaker. All or nothing: false means at least one is too
+    /// big or does not fit, and nothing was held.
     ///
     /// A `sponsor_all` chain has no limits to hold against, so it only records the hold.
     pub async fn hold(
         &self,
         digest: B256,
-        subject: &QuotaSubject,
-        costs: impl IntoIterator<Item = SponsoredCost>,
+        costs: impl IntoIterator<Item = (QuotaSubject, SponsoredCost)>,
         claimed: bool,
         expires_at: DateTime<Utc>,
     ) -> Result<bool, StorageError> {
         let mut holds = Vec::new();
-        for cost in costs {
+        for (subject, cost) in costs {
             let chain_id = cost.chain_id;
             let cfg = self.config_for(chain_id);
             if !cfg.sponsor_all && cost.gas_limit > cfg.max_gas_per_tx {
@@ -372,10 +408,12 @@ mod tests {
         let subject = QuotaSubject::new(DEV_SUB.to_string());
         let until = Utc::now() + chrono::TimeDelta::minutes(1);
 
-        assert!(eval.hold(B256::random(), &subject, [cost(300)], false, until).await.unwrap());
+        let costs = [(subject.clone(), cost(300))];
+        assert!(eval.hold(B256::random(), costs, false, until).await.unwrap());
         assert_eq!(storage.held_sponsorship_wei(DEV_SUB, CHAIN).await.unwrap(), U256::from(300));
 
-        assert!(eval.hold(B256::random(), &subject, [cost(50_000)], false, until).await.unwrap());
+        let costs = [(subject, cost(50_000))];
+        assert!(eval.hold(B256::random(), costs, false, until).await.unwrap());
         assert_eq!(storage.held_sponsorship_wei(DEV_SUB, CHAIN).await.unwrap(), U256::from(10_300));
     }
 
@@ -725,16 +763,64 @@ mod tests {
         let until = Utc::now() + chrono::TimeDelta::minutes(1);
         let status = eval.quota_status(None, Some(&agent), CHAIN).await.unwrap().unwrap();
         assert_eq!(status.cap_wei, U256::from(1_000));
-        let over = |subject: &str| (QuotaSubject::new(subject), [cost(1_001)]);
-        let (subject, costs) = over(&agent);
-        assert!(!eval.hold(B256::random(), &subject, costs, false, until).await.unwrap());
-        let (subject, costs) = over(USER);
-        assert!(eval.hold(B256::random(), &subject, costs, false, until).await.unwrap());
+        let over = |subject: &str| [(QuotaSubject::new(subject), cost(1_001))];
+        assert!(!eval.hold(B256::random(), over(&agent), false, until).await.unwrap());
+        assert!(eval.hold(B256::random(), over(USER), false, until).await.unwrap());
 
         seed(&storage, &agent, CHAIN, U256::from(1_000)).await;
         assert!(!eval.is_sponsored(EOA, Some(&agent), &[call_to(TARGET)], CHAIN).await.unwrap());
         let status = eval.quota_status(None, Some(USER), CHAIN).await.unwrap().unwrap();
         assert_eq!(status.breaker.spent_wei, U256::from(1_000));
+    }
+
+    // One multichain quote over a chain that gives agents a quota of their own and one that
+    // does not: each chain's hold lands on the subject its own policy names.
+    #[tokio::test]
+    async fn each_cost_chain_holds_on_its_own_subject() {
+        let mut cfg = user_mode_cfg();
+        cfg.sponsored_chains.insert(OTHER_CHAIN);
+        let per_chain = ChainSponsorshipConfig { agent_quota: Some(true), ..Default::default() };
+        let storage = RelayStorage::in_memory();
+        let eval = SponsorshipEvaluator::new(
+            cfg,
+            HashMap::from([(OTHER_CHAIN, per_chain)]),
+            storage.clone(),
+        );
+        let agent = eval.quota_user(Some(USER), Some(AGENT), OTHER_CHAIN).unwrap();
+        assert_ne!(agent, USER);
+
+        for (request_chain, expected_main) in [(CHAIN, USER), (OTHER_CHAIN, agent.as_str())] {
+            let (main, per_chain) = eval
+                .quote_subjects(EOA, Some(USER), Some(AGENT), request_chain, [CHAIN, OTHER_CHAIN])
+                .unwrap();
+            assert_eq!(main.as_str(), expected_main);
+            let subject_on = |chain| {
+                let own =
+                    per_chain.iter().find_map(|(c, subject)| (*c == chain).then_some(subject));
+                own.unwrap_or(&main).clone()
+            };
+            assert_eq!(subject_on(CHAIN).as_str(), USER);
+            assert_eq!(subject_on(OTHER_CHAIN).as_str(), agent);
+
+            let until = Utc::now() + chrono::TimeDelta::minutes(1);
+            let costs = [CHAIN, OTHER_CHAIN]
+                .map(|chain_id| (subject_on(chain_id), SponsoredCost { chain_id, ..cost(100) }));
+            assert!(eval.hold(B256::random(), costs, false, until).await.unwrap());
+        }
+        for (subject, chain, expected) in [
+            (USER, CHAIN, 200),
+            (&agent, OTHER_CHAIN, 200),
+            (USER, OTHER_CHAIN, 0),
+            (&agent, CHAIN, 0),
+        ] {
+            let held = storage.held_sponsorship_wei(subject, chain).await.unwrap();
+            assert_eq!(held, U256::from(expected), "{subject} on {chain}");
+        }
+
+        // A phone request names one subject everywhere, so nothing is added to the quote.
+        let (main, per_chain) =
+            eval.quote_subjects(EOA, Some(USER), None, CHAIN, [CHAIN, OTHER_CHAIN]).unwrap();
+        assert_eq!((main.as_str(), per_chain.len()), (USER, 0));
     }
 
     // Two agents of one user, and one agent of two users, each have a quota of their own.
