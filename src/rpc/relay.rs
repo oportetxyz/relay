@@ -1328,9 +1328,7 @@ impl Relay {
         let mut calls = request.calls.clone();
 
         // Check if upgrade is needed (only for delegated accounts)
-        if let Some(new_impl) = self.maybe_delegation_upgrade(delegation_implementation)? {
-            calls.push(Call::upgrade_proxy_account(new_impl));
-        }
+        let upgrade = self.maybe_delegation_upgrade(delegation_implementation)?;
 
         let mut additional_authorization = None;
 
@@ -1359,6 +1357,12 @@ impl Relay {
                 .await?
                 .ok_or(KeysError::UnknownKeyHash(key_hash))?
         };
+
+        // why: the upgrade is a self-call only an admin key may make; a session key's bundle
+        // would revert on it, so that bundle runs on the old implementation instead.
+        if let Some(new_impl) = upgrade.filter(|_| may_upgrade(&key)) {
+            calls.push(Call::upgrade_proxy_account(new_impl));
+        }
 
         // We only apply client-supplied state overrides on intents on the destination chain
         let (state_overrides, balance_overrides) = match intent_kind {
@@ -4460,10 +4464,30 @@ pub fn adjust_balance_for_decimals(balance: U256, from_decimals: u8, to_decimals
     if diff > 0 { balance / factor } else { balance * factor }
 }
 
+/// Whether `key` may run `upgradeProxyAccount`: the account lets only the EOA key or a super
+/// admin make a self-call, so a session key, hooked or not, may not.
+fn may_upgrade(key: &IntentKey<Key>) -> bool {
+    key.as_stored_key().is_none_or(|key| key.isSuperAdmin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::U40;
     use alloy::primitives::U256;
+
+    #[test]
+    fn only_an_admin_key_may_upgrade() {
+        assert!(may_upgrade(&IntentKey::EoaRootKey));
+        assert!(may_upgrade(&IntentKey::StoredKey(Key::webauthn(Bytes::new(), U40::ZERO, true))));
+        // A hooked key is a session key to the relay: its policy lives on chain only.
+        assert!(!may_upgrade(&IntentKey::StoredKey(Key::p256(Bytes::new(), U40::ZERO, false))));
+        assert!(!may_upgrade(&IntentKey::StoredKey(Key::secp256k1(
+            Address::ZERO,
+            U40::ZERO,
+            false
+        ))));
+    }
 
     #[test]
     fn test_adjust_balance_for_decimals() {
