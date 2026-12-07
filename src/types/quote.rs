@@ -450,6 +450,36 @@ mod tests {
         );
     }
 
+    /// Digests and serializations taken at b30262a9, before quotes carried a subject per chain.
+    /// A sponsored quote whose chains all name one subject must not change by a byte.
+    #[test]
+    fn a_quote_with_one_subject_is_unchanged() {
+        let subject = Some(QuotaSubject::new("sub-7f3a"));
+        let single = Quotes { quota_subject: subject.clone(), ..fixed_quotes(0, None) };
+        let mut multi =
+            Quotes { quota_subject: subject, ..fixed_quotes(0, Some(B256::repeat_byte(3))) };
+        let mut second = fixed_quote(0);
+        second.chain_id = 8453;
+        multi.quotes.push(second);
+
+        let pinned = [
+            (
+                single,
+                b256!("0x6c3930342956fc039dab160bd52ea0dd5b82895feb355030386d582474ae9de2"),
+                b256!("0x8912b0290c56ec6a7ccc0c6cc83ce9edc39c829ffc095accf96fe75696761e56"),
+            ),
+            (
+                multi,
+                b256!("0x1b2881808f98e9180307a9c9a964f5d0c09bbd35c72321fd0ee64d22d54375ba"),
+                b256!("0xf65abae981f2a2172b6ec3b6138068b2cc1ce2f0366bcf0b139d3bd5ae3cc1cb"),
+            ),
+        ];
+        for (quotes, digest, wire) in pinned {
+            assert_eq!(quotes.digest(), digest);
+            assert_eq!(keccak256(serde_json::to_string(&quotes).unwrap()), wire);
+        }
+    }
+
     fn sign(quotes: Quotes) -> (Address, serde_json::Value) {
         let signer = PrivateKeySigner::from_bytes(&B256::repeat_byte(7)).unwrap();
         let signature = signer.sign_hash_sync(&quotes.digest()).unwrap();
