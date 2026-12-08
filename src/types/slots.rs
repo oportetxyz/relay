@@ -13,6 +13,7 @@ use alloy::{
         trace::geth::{GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace},
     },
     sol_types::SolCall,
+    transports::TransportError,
 };
 use dashmap::DashMap;
 use futures::future::join_all;
@@ -55,7 +56,8 @@ impl Erc20Slots {
     ///    - Standard or Solady → compute slot
     ///    - Unknown → check account_slots cache or use StorageSlotFinder (and cache it).
     /// 2. If layout not cached:
-    ///    - Attempt to discover layout via opcode trace (Unknown when the RPC refuses the trace)
+    ///    - Attempt to discover layout via opcode trace (Unknown when the RPC refuses the trace; a
+    ///      trace that fails otherwise is not cached and is retried by the next quote)
     ///    - Go to 1.
     pub async fn compute_balance_slot<P: Provider + DebugApi>(
         &self,
@@ -86,9 +88,14 @@ impl Erc20Slots {
         token: Address,
         account: Address,
     ) -> Result<Option<B256>, RelayError> {
-        let layout = BalanceLayout::discover(provider, token).await?;
-
-        self.layouts.insert(token, layout.clone());
+        let layout = match BalanceLayout::discover(provider, token).await? {
+            Discovery::Settled(layout) => {
+                self.layouts.insert(token, layout.clone());
+                layout
+            }
+            // Not cached, so the next quote for this token traces again.
+            Discovery::Unsettled => BalanceLayout::Unknown,
+        };
 
         // Now find the slot
         if let Some(slot) = layout.compute_slot(account) {
@@ -139,6 +146,29 @@ impl Erc20Slots {
     }
 }
 
+/// Outcome of a layout discovery.
+#[derive(Debug)]
+enum Discovery {
+    /// The layout is known for good and can be cached for the token.
+    Settled(BalanceLayout),
+    /// The layout trace failed for a reason that may pass, so this quote finds its slot per
+    /// account and a later quote traces again.
+    Unsettled,
+}
+
+/// Whether an RPC refused the default struct-logger trace for good: the method is missing, or
+/// the node demands a named tracer (Rise: `missing field tracer`). Anything else, such as a
+/// timeout or a node behind on blocks, may pass on the next call.
+fn is_tracer_refusal(err: &TransportError) -> bool {
+    let Some(payload) = err.as_error_resp() else { return false };
+    let data = payload.data.as_ref().map(|data| data.get()).unwrap_or_default();
+    let message = payload.message.to_lowercase();
+    payload.code == -32601
+        || message.contains("method not supported")
+        || message.contains("unsupported method")
+        || (payload.code == -32602 && data.contains("missing field `tracer`"))
+}
+
 /// Storage layout schemes for ERC20 balance mappings.
 #[derive(Debug, Clone)]
 enum BalanceLayout {
@@ -156,7 +186,7 @@ impl BalanceLayout {
     async fn discover<P: Provider + DebugApi>(
         provider: &P,
         token_address: Address,
-    ) -> Result<Self, RelayError> {
+    ) -> Result<Discovery, RelayError> {
         let eoa = Address::random();
 
         // Use StorageSlotFinder to find the actual storage slot
@@ -165,7 +195,7 @@ impl BalanceLayout {
             .find_slot()
             .await?
         else {
-            return Ok(Self::Unknown);
+            return Ok(Discovery::Settled(Self::Unknown));
         };
 
         // Now trace to find the KECCAK256 operation and extract the layout
@@ -190,17 +220,26 @@ impl BalanceLayout {
         debug!(token = %token_address, slot = %actual_slot, "Tracing to find layout pattern");
 
         // Some RPCs refuse the default struct-logger trace (Rise accepts only named tracers on
-        // some backends). StorageSlotFinder per account still finds the slot, so a refused trace
-        // costs speed, not the quote.
+        // some backends). StorageSlotFinder per account still finds the slot, so a failed trace
+        // costs speed, not the quote. Only a refusal settles the token on that path; any other
+        // failure is retried by the next quote.
         let trace = match provider.debug_trace_call(tx, BlockId::latest(), trace_options).await {
             Ok(trace) => trace,
-            Err(err) => {
+            Err(err) if is_tracer_refusal(&err) => {
                 warn!(
                     token = %token_address,
                     %err,
                     "Layout trace refused, finding balance slots per account"
                 );
-                return Ok(Self::Unknown);
+                return Ok(Discovery::Settled(Self::Unknown));
+            }
+            Err(err) => {
+                warn!(
+                    token = %token_address,
+                    %err,
+                    "Layout trace failed, finding this balance slot per account and retrying later"
+                );
+                return Ok(Discovery::Unsettled);
             }
         };
 
@@ -253,13 +292,13 @@ impl BalanceLayout {
                         "Found mapping layout pattern"
                     );
 
-                    return Ok(Self::Known { prefix, suffix });
+                    return Ok(Discovery::Settled(Self::Known { prefix, suffix }));
                 }
             }
         }
 
         debug!(token = %token_address, "Could not find mapping pattern in trace");
-        Ok(Self::Unknown)
+        Ok(Discovery::Settled(Self::Unknown))
     }
 
     /// Compute the storage slot for a given account address.
@@ -456,6 +495,124 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    mod trace_failures {
+        use super::*;
+        use alloy::{
+            primitives::{Bytes, U256},
+            rpc::{
+                json_rpc::ErrorPayload,
+                types::{AccessList, AccessListItem, AccessListResult},
+            },
+            transports::mock::Asserter,
+        };
+        use serde_json::value::RawValue;
+
+        const TOKEN: Address = address!("e436820ba0C69702c1d3E601d421c0eF38262739");
+        const SLOT: B256 = B256::repeat_byte(0x42);
+
+        /// Queues the two calls StorageSlotFinder makes: the access list, then a balanceOf with
+        /// the slot overridden that returns StorageSlotFinder's marker value.
+        fn queue_slot_finder(asserter: &Asserter) {
+            asserter.push_success(&AccessListResult {
+                access_list: AccessList(vec![AccessListItem {
+                    address: TOKEN,
+                    storage_keys: vec![SLOT],
+                }]),
+                gas_used: U256::from(31_182),
+                error: None,
+            });
+            asserter.push_success(&Bytes::from(U256::from(1337).to_be_bytes_vec()));
+        }
+
+        /// Rise's answer to a default struct-logger trace on 2026-12-08.
+        fn rise_tracer_refusal() -> ErrorPayload {
+            ErrorPayload {
+                code: -32602,
+                message: "Invalid params".into(),
+                data: Some(
+                    RawValue::from_string(r#""missing field `tracer` at line 1 column 65""#.into())
+                        .unwrap(),
+                ),
+            }
+        }
+
+        fn transient_failure() -> ErrorPayload {
+            ErrorPayload { code: -32000, message: "header not found".into(), data: None }
+        }
+
+        #[test]
+        fn only_a_refused_tracer_counts_as_a_refusal() {
+            let resp = |payload: ErrorPayload| TransportError::ErrorResp(payload);
+            assert!(is_tracer_refusal(&resp(rise_tracer_refusal())));
+            assert!(is_tracer_refusal(&resp(ErrorPayload {
+                code: -32601,
+                message: "the method debug_traceCall does not exist/is not available".into(),
+                data: None,
+            })));
+            assert!(is_tracer_refusal(&resp(ErrorPayload {
+                code: -32000,
+                message: "Method not supported".into(),
+                data: None,
+            })));
+            assert!(!is_tracer_refusal(&resp(transient_failure())));
+            assert!(!is_tracer_refusal(&resp(ErrorPayload {
+                code: -32602,
+                message: "Invalid params".into(),
+                data: Some(RawValue::from_string(r#""invalid block number""#.into()).unwrap()),
+            })));
+            assert!(!is_tracer_refusal(&alloy::transports::TransportErrorKind::custom_str(
+                "connection reset"
+            )));
+        }
+
+        #[tokio::test]
+        async fn a_refused_tracer_settles_the_token_on_per_account_slots() {
+            let asserter = Asserter::new();
+            let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+            let slots = Erc20Slots::new(&provider, &Assets::new(HashMap::new())).await.unwrap();
+            let account = Address::repeat_byte(1);
+
+            queue_slot_finder(&asserter);
+            asserter.push_failure(rise_tracer_refusal());
+            queue_slot_finder(&asserter);
+            let slot = slots.compute_balance_slot(&provider, TOKEN, account).await.unwrap();
+
+            assert_eq!(slot, Some(SLOT));
+            assert!(slots.has_token(TOKEN) && slots.is_unknown(TOKEN));
+            // A later account goes straight to StorageSlotFinder: no new layout trace.
+            queue_slot_finder(&asserter);
+            let other = slots.compute_balance_slot(&provider, TOKEN, Address::repeat_byte(2)).await;
+            assert_eq!(other.unwrap(), Some(SLOT));
+            assert!(asserter.read_q().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_transient_trace_failure_is_retried_by_the_next_quote() {
+            let asserter = Asserter::new();
+            let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+            let slots = Erc20Slots::new(&provider, &Assets::new(HashMap::new())).await.unwrap();
+            let account = Address::repeat_byte(1);
+
+            queue_slot_finder(&asserter);
+            asserter.push_failure(transient_failure());
+            queue_slot_finder(&asserter);
+            let slot = slots.compute_balance_slot(&provider, TOKEN, account).await.unwrap();
+
+            // The quote still gets its slot, but the token is not settled as Unknown.
+            assert_eq!(slot, Some(SLOT));
+            assert!(!slots.has_token(TOKEN));
+
+            // The next quote traces again. This time the RPC refuses the tracer outright.
+            queue_slot_finder(&asserter);
+            asserter.push_failure(rise_tracer_refusal());
+            queue_slot_finder(&asserter);
+            let again = slots.compute_balance_slot(&provider, TOKEN, account).await.unwrap();
+            assert_eq!(again, Some(SLOT));
+            assert!(asserter.read_q().is_empty(), "the second quote did not trace again");
+            assert!(slots.has_token(TOKEN) && slots.is_unknown(TOKEN));
         }
     }
 }

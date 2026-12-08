@@ -1461,6 +1461,8 @@ impl Relay {
     ) -> RpcResult<PrepareCallsResponse> {
         // Checks calls and precall calls in the request
         request.check_calls(self.contracts().delegation_implementation())?;
+        // Bounds the slot lookups a client's balance overrides can ask for.
+        request.balance_overrides.check_account_limit().map_err(RelayError::from)?;
 
         let provider = self.provider(request.chain_id)?;
 
