@@ -1061,6 +1061,10 @@ pub struct TransactionServiceConfig {
     /// Timeout after which we consider transaction as failed, in seconds.
     #[serde(with = "crate::serde::duration")]
     pub transaction_timeout: Duration,
+    /// How long a signer's chain nonce may stay put while it has transactions in flight before
+    /// the signer counts as stalled and `health` fails, in seconds.
+    #[serde(with = "crate::serde::duration", default = "default_signer_stall_threshold")]
+    pub signer_stall_threshold: Duration,
     /// Mapping of a chain ID to RPC endpoint of the public node for OP rollups that can be used
     /// for querying transactions.
     #[serde(with = "crate::serde::hash_map")]
@@ -1081,12 +1085,20 @@ impl Default for TransactionServiceConfig {
             balance_check_interval: Duration::from_secs(5),
             nonce_check_interval: Duration::from_secs(60),
             transaction_timeout: Duration::from_secs(60),
+            signer_stall_threshold: default_signer_stall_threshold(),
             max_queued_per_eoa: 1,
             public_node_endpoints: HashMap::default(),
             send_raw_transaction_sync: false,
             min_watch_window: Duration::ZERO,
         }
     }
+}
+
+/// Three minutes: three transaction timeouts at the default, so one slow block or one replaced
+/// transaction does not trip it, while a stuck signer shows long before the 76 minutes of
+/// ENG-414.
+const fn default_signer_stall_threshold() -> Duration {
+    Duration::from_secs(180)
 }
 
 /// Legacy orchestrator and simulator contracts.

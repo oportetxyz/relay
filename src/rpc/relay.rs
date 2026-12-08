@@ -2906,6 +2906,13 @@ impl RelayApiServer for Relay {
         .is_ok();
         let quote_signer = self.inner.quote_signer.address();
 
+        // why: a signer stuck behind a lost nonce answered "rpc ok" for 76 minutes (ENG-414).
+        // Only here, not in `ready`: a deploy must still go live, since a restart is one way out.
+        // The signer's own stall check logs which one, once per reading, not once per probe.
+        if self.chains().any(|chain| !chain.transactions().stalled_signers().is_empty()) {
+            return Err(RelayError::StalledSigner.into());
+        }
+
         if chains_ok && self.check_db_health().await {
             Ok(Health {
                 status: "rpc ok".into(),
