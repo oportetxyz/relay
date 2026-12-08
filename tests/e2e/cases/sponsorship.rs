@@ -571,13 +571,16 @@ async fn quotes_inside_one_ttl_fit_a_quota_narrower_than_their_maximum() -> eyre
     let mut env = Environment::setup().await?;
     let chain = env.chain_id();
     let erc20 = env.erc20;
-    let mut seen = None;
+    let mut quota = None;
     let sponsored = sponsor_inside_one_ttl(&mut env, 2, |cost| {
-        seen = Some(cost);
+        // Two holds plus 1% of one: each quote simulates with a random signer and recipient,
+        // so its gas, and so its hold, can sit a few gas off the probe's.
+        let per_user_wei = cost.expected * U256::from(201) / U256::from(100);
+        quota = Some((per_user_wei, cost.maximum));
         SponsorshipConfig {
             sponsored_chains: [chain].into(),
             whitelisted_contracts: std::iter::once(erc20).collect(),
-            per_user_wei: cost.expected * U256::from(2),
+            per_user_wei,
             circuit_breaker_wei: U256::MAX,
             window_hours: 24,
             ..Default::default()
@@ -585,8 +588,8 @@ async fn quotes_inside_one_ttl_fit_a_quota_narrower_than_their_maximum() -> eyre
     })
     .await?;
 
-    let cost = seen.expect("the limits were read");
-    assert!(cost.expected * U256::from(2) < cost.maximum);
+    let (per_user_wei, maximum) = quota.expect("the limits were read");
+    assert!(per_user_wei < maximum);
     assert_eq!(sponsored, 2);
     Ok(())
 }
