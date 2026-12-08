@@ -77,6 +77,16 @@ pub struct SponsorshipConfig {
     /// Most gas one sponsored transaction may use. A bigger transaction is not sponsored.
     #[serde(default = "default_max_gas_per_tx")]
     pub max_gas_per_tx: u64,
+    /// Under `quota_key = user`, count an agent's requests (a verified token naming an
+    /// agent client in `azp`) on a quota of their own per user and agent, so an agent
+    /// cannot spend the quota of the user's own devices. The breaker still counts them.
+    /// Off by default: agent requests then count as the user's, as before.
+    #[serde(default)]
+    pub agent_quota: bool,
+    /// Each agent's cap over the window (wei). Unset means `per_user_wei`. The cap is per agent,
+    /// with no total per user: a user with N linked agents has N of these, so size it for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_agent_wei: Option<U256>,
 }
 
 const fn default_max_gas_per_tx() -> u64 {
@@ -99,6 +109,8 @@ impl Default for SponsorshipConfig {
             verified_skips_target_guard: false,
             quota_overrides: HashMap::new(),
             max_gas_per_tx: default_max_gas_per_tx(),
+            agent_quota: false,
+            per_agent_wei: None,
         }
     }
 }
@@ -138,6 +150,12 @@ pub struct ChainSponsorshipConfig {
     /// in the chain's own native unit, so one number cannot fit every chain.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub quota_overrides: HashMap<String, u128>,
+    /// Override for [`SponsorshipConfig::agent_quota`].
+    #[serde(default)]
+    pub agent_quota: Option<bool>,
+    /// Override for [`SponsorshipConfig::per_agent_wei`].
+    #[serde(default)]
+    pub per_agent_wei: Option<U256>,
 }
 
 impl SponsorshipConfig {
@@ -177,6 +195,8 @@ impl SponsorshipConfig {
                 .unwrap_or(self.verified_skips_target_guard),
             quota_overrides,
             max_gas_per_tx: o.max_gas_per_tx.unwrap_or(self.max_gas_per_tx),
+            agent_quota: o.agent_quota.unwrap_or(self.agent_quota),
+            per_agent_wei: o.per_agent_wei.or(self.per_agent_wei),
         }
     }
 }

@@ -472,6 +472,7 @@ async fn books_the_subject_bound_at_prepare() -> eyre::Result<()> {
         dev_api_key: Some(DEV_KEY.to_string()),
         dev_subject: None,
         enforce_wallet_claim: false,
+        audience: None,
     });
     let key = account(&mut env, sponsorship).await?;
     mint_erc20s(&[env.erc20], &[env.eoa.address()], env.provider()).await?;
@@ -570,13 +571,16 @@ async fn quotes_inside_one_ttl_fit_a_quota_narrower_than_their_maximum() -> eyre
     let mut env = Environment::setup().await?;
     let chain = env.chain_id();
     let erc20 = env.erc20;
-    let mut seen = None;
+    let mut quota = None;
     let sponsored = sponsor_inside_one_ttl(&mut env, 2, |cost| {
-        seen = Some(cost);
+        // Two holds plus 1% of one: each quote simulates with a random signer and recipient,
+        // so its gas, and so its hold, can sit a few gas off the probe's.
+        let per_user_wei = cost.expected * U256::from(201) / U256::from(100);
+        quota = Some((per_user_wei, cost.maximum));
         SponsorshipConfig {
             sponsored_chains: [chain].into(),
             whitelisted_contracts: std::iter::once(erc20).collect(),
-            per_user_wei: cost.expected * U256::from(2),
+            per_user_wei,
             circuit_breaker_wei: U256::MAX,
             window_hours: 24,
             ..Default::default()
@@ -584,8 +588,8 @@ async fn quotes_inside_one_ttl_fit_a_quota_narrower_than_their_maximum() -> eyre
     })
     .await?;
 
-    let cost = seen.expect("the limits were read");
-    assert!(cost.expected * U256::from(2) < cost.maximum);
+    let (per_user_wei, maximum) = quota.expect("the limits were read");
+    assert!(per_user_wei < maximum);
     assert_eq!(sponsored, 2);
     Ok(())
 }
@@ -965,6 +969,7 @@ async fn the_reported_quota_leaves_out_what_is_held() -> eyre::Result<()> {
         dev_api_key: Some(DEV_KEY.to_string()),
         dev_subject: None,
         enforce_wallet_claim: false,
+        audience: None,
     });
     let key = account(&mut env, sponsorship).await?;
     mint_erc20s(&[env.erc20], &[env.eoa.address()], env.provider()).await?;
@@ -1024,6 +1029,16 @@ pub(super) fn token(key: &ed25519_dalek::SigningKey, wallets: Option<serde_json:
     if let Some(wallets) = wallets {
         payload["wallets"] = wallets;
     }
+    signed(key, payload)
+}
+
+/// Signs a token for the same user that names `azp` as the agent client acting for them.
+fn agent_token(key: &ed25519_dalek::SigningKey, azp: &str) -> String {
+    signed(key, serde_json::json!({ "sub": "user-1", "exp": 32_503_680_000i64, "azp": azp }))
+}
+
+/// Signs `payload` as the auth server would.
+fn signed(key: &ed25519_dalek::SigningKey, payload: serde_json::Value) -> String {
     let header = serde_json::json!({ "alg": "EdDSA", "kid": TOKEN_KID });
     let input = format!(
         "{}.{}",
@@ -1051,6 +1066,7 @@ pub(super) fn token_auth(jwks_url: String, enforce_wallet_claim: bool) -> AuthCo
         dev_api_key: Some(TOKEN_DEV_KEY.to_string()),
         dev_subject: None,
         enforce_wallet_claim,
+        audience: None,
     }
 }
 
@@ -1167,5 +1183,31 @@ async fn a_quote_the_user_pays_for_needs_no_address_in_the_token() -> eyre::Resu
     let client = client_with(&env, &token(&signing, Some(serde_json::json!([]))))?;
 
     assert!(!charged(&prepare_through(&client, &env, &key).await?).is_zero());
+    Ok(())
+}
+
+/// What an agent's quote for `user-1` holds on the agent's own quota and on the user's.
+async fn agent_and_user_holds(agent_quota: bool) -> eyre::Result<(U256, U256)> {
+    let (env, key, signing) =
+        token_account(false, |policy| SponsorshipConfig { agent_quota, ..policy }).await?;
+    let client = client_with(&env, &agent_token(&signing, "onramp-mcp"))?;
+
+    assert!(charged(&prepare_through(&client, &env, &key).await?).is_zero());
+    Ok((held_for(&env, r#"agent:"user-1":"onramp-mcp""#).await?, held_for(&env, "user-1").await?))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_holds_on_its_own_quota() -> eyre::Result<()> {
+    let (agent, user) = agent_and_user_holds(true).await?;
+    assert!(!agent.is_zero());
+    assert_eq!(user, U256::ZERO);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_policy_an_agent_holds_on_the_users_quota() -> eyre::Result<()> {
+    let (agent, user) = agent_and_user_holds(false).await?;
+    assert_eq!(agent, U256::ZERO);
+    assert!(!user.is_zero());
     Ok(())
 }

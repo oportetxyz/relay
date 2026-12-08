@@ -20,6 +20,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::config::Audience;
 use alloy::primitives::Address;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -38,6 +39,12 @@ use tracing::{debug, warn};
 /// request extensions by [`JwtAuthService`] and read by the RPC layer.
 #[derive(Clone, Debug)]
 pub struct VerifiedSub(pub String);
+
+/// The agent client (`azp` claim) of a JWKS-verified token, inserted beside its
+/// [`VerifiedSub`]. Our server sets `azp` only on the tokens it mints for an agent
+/// acting for the user, so its presence is what marks a request as an agent's.
+#[derive(Clone, Debug)]
+pub struct VerifiedAgent(pub String);
 
 /// LOCAL-ONLY dev escape hatch. A request whose bearer token equals `api_key`
 /// (compared in constant time) is accepted without JWKS verification and gets
@@ -83,6 +90,24 @@ struct JwtHeader {
 struct JwtPayload {
     sub: String,
     exp: i64,
+    /// Kept loose, so a token whose `aud` has an odd shape still verifies when no audience
+    /// is configured, as it did before the check existed.
+    #[serde(default)]
+    aud: serde_json::Value,
+}
+
+/// Whether a token's `aud` names `expected`: RFC 7519 lets it be one string or a list.
+fn names_audience(aud: &serde_json::Value, expected: &str) -> bool {
+    match aud {
+        serde_json::Value::String(aud) => aud == expected,
+        serde_json::Value::Array(auds) => auds.iter().any(|aud| aud.as_str() == Some(expected)),
+        _ => false,
+    }
+}
+
+#[derive(Deserialize)]
+struct AgentClaim {
+    azp: String,
 }
 
 #[derive(Deserialize)]
@@ -126,6 +151,8 @@ pub struct JwksCache {
     client: reqwest::Client,
     jwks_url: String,
     keys: std::sync::Arc<RwLock<HashMap<String, VerifyingKey>>>,
+    /// The `aud` a token must carry (any one of a list); `None` checks no audience.
+    audience: Option<Audience>,
 }
 
 impl JwksCache {
@@ -136,12 +163,19 @@ impl JwksCache {
             client: reqwest::Client::new(),
             jwks_url,
             keys: std::sync::Arc::new(RwLock::new(HashMap::new())),
+            audience: None,
         }
     }
 
+    /// Requires every token to name `audience` (any one of a list) in its `aud` claim, when set.
+    pub fn with_audience(mut self, audience: Option<Audience>) -> Self {
+        self.audience = audience;
+        self
+    }
+
     /// Verify a bearer token, returning the `sub` claim on success. Fail-closed:
-    /// any malformed segment, unknown key, bad signature, or expired token
-    /// yields `None`.
+    /// any malformed segment, unknown key, bad signature, expired token, or (when an
+    /// audience is configured) a token not naming it yields `None`.
     pub async fn verify(&self, token: &str) -> Option<String> {
         let mut parts = token.split('.');
         let header_b64 = parts.next()?;
@@ -170,6 +204,12 @@ impl JwksCache {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
         if payload.exp <= now {
             debug!("jwt: expired");
+            return None;
+        }
+        if let Some(expected) = &self.audience
+            && !expected.values().iter().any(|expected| names_audience(&payload.aud, expected))
+        {
+            debug!("jwt: wrong audience");
             return None;
         }
 
@@ -260,6 +300,14 @@ fn wallets_claim(token: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The `azp` claim of an already verified token, read apart from verification like
+/// [`wallets_claim`]. `None` when absent, empty or malformed.
+fn agent_claim(token: &str) -> Option<String> {
+    let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
+    let claim = serde_json::from_slice::<AgentClaim>(&payload).ok()?;
+    (!claim.azp.is_empty()).then_some(claim.azp)
+}
+
 /// The service produced by [`JwtAuthLayer`]; resolves the bearer credential (dev
 /// hatch first, then JWKS) before delegating to `inner`.
 #[derive(Clone, Debug)]
@@ -314,6 +362,9 @@ where
                     && let Some(sub) = cache.verify(&token).await
                 {
                     request.extensions_mut().insert(VerifiedSub(sub));
+                    if let Some(agent) = agent_claim(&token) {
+                        request.extensions_mut().insert(VerifiedAgent(agent));
+                    }
                     wallets = wallets.map(|_| wallets_claim(&token));
                 }
             }
@@ -386,6 +437,71 @@ mod tests {
         assert!(cache.verify(&token).await.is_none());
     }
 
+    /// A token for `user-123` signed by `sk`, with `aud` as its audience claim when given.
+    fn jwt_with_audience(sk: &SigningKey, aud: Option<serde_json::Value>) -> String {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","kid":"kid-1"}"#);
+        let mut payload = serde_json::json!({ "sub": "user-123", "exp": 32_503_680_000i64 });
+        if let Some(aud) = aud {
+            payload["aud"] = aud;
+        }
+        let input = format!("{header}.{}", URL_SAFE_NO_PAD.encode(payload.to_string()));
+        let signature = sk.sign(input.as_bytes()).to_bytes();
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
+    }
+
+    // Unset, no audience is checked: a token with any `aud`, or none, verifies as before.
+    #[tokio::test]
+    async fn without_an_audience_any_token_verifies() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let cache = preloaded_cache("kid-1", sk.verifying_key()).await;
+        let auds = ["https://elsewhere".into(), serde_json::json!([]), serde_json::json!(7)];
+        for aud in std::iter::once(None).chain(auds.map(Some)) {
+            let token = jwt_with_audience(&sk, aud);
+            assert_eq!(cache.verify(&token).await.as_deref(), Some("user-123"));
+        }
+    }
+
+    // Set, a token must name the audience, as its one `aud` or one in a list; a token with
+    // another audience, none, or a malformed one is refused.
+    #[tokio::test]
+    async fn with_an_audience_a_token_must_name_it() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let cache = preloaded_cache("kid-1", sk.verifying_key())
+            .await
+            .with_audience(Some("https://relay".into()));
+        for aud in [serde_json::json!("https://relay"), serde_json::json!(["x", "https://relay"])] {
+            let token = jwt_with_audience(&sk, Some(aud));
+            assert_eq!(cache.verify(&token).await.as_deref(), Some("user-123"));
+        }
+        for aud in [
+            None,
+            Some(serde_json::json!("https://elsewhere")),
+            Some(serde_json::json!(["https://elsewhere"])),
+            Some(serde_json::json!("https://relay/")),
+            Some(serde_json::json!(7)),
+        ] {
+            let token = jwt_with_audience(&sk, aud);
+            assert!(cache.verify(&token).await.is_none());
+        }
+    }
+
+    // Set to a list, a token naming any entry passes (here the second); one naming none is refused.
+    #[tokio::test]
+    async fn with_an_audience_list_a_token_must_name_one() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let cache = preloaded_cache("kid-1", sk.verifying_key()).await.with_audience(Some(
+            Audience::Many(vec!["onramp-relay".into(), "https://relay".into()]),
+        ));
+        for aud in [serde_json::json!("https://relay"), serde_json::json!(["x", "https://relay"])] {
+            let token = jwt_with_audience(&sk, Some(aud));
+            assert_eq!(cache.verify(&token).await.as_deref(), Some("user-123"));
+        }
+        for aud in [None, Some(serde_json::json!("https://elsewhere"))] {
+            let token = jwt_with_audience(&sk, aud);
+            assert!(cache.verify(&token).await.is_none());
+        }
+    }
+
     /// A signed token with `wallets` as its claim.
     fn jwt_with_wallets(sk: &SigningKey, wallets: serde_json::Value) -> String {
         let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","kid":"kid-1"}"#);
@@ -441,17 +557,27 @@ mod tests {
         cache: Option<JwksCache>,
         bearer: Option<&str>,
     ) -> Option<String> {
+        resolved(dev, cache, bearer).await.0
+    }
+
+    /// As [`resolved_sub`], with the [`VerifiedAgent`] the inner service observed.
+    async fn resolved(
+        dev: Option<DevBypass>,
+        cache: Option<JwksCache>,
+        bearer: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
         use std::sync::{Arc, Mutex};
         use tower::ServiceExt;
 
-        let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        type Seen = (Option<String>, Option<String>);
+        let seen: Arc<Mutex<Seen>> = Arc::new(Mutex::new((None, None)));
         let sink = seen.clone();
         let inner = tower::service_fn(move |req: HttpRequest<HttpBody>| {
             let sink = sink.clone();
             async move {
-                if let Some(v) = req.extensions().get::<VerifiedSub>() {
-                    *sink.lock().unwrap() = Some(v.0.clone());
-                }
+                let mut sink = sink.lock().unwrap();
+                sink.0 = req.extensions().get::<VerifiedSub>().map(|v| v.0.clone());
+                sink.1 = req.extensions().get::<VerifiedAgent>().map(|v| v.0.clone());
                 Ok::<HttpResponse<HttpBody>, BoxError>(HttpResponse::new(HttpBody::empty()))
             }
         });
@@ -464,6 +590,45 @@ mod tests {
         let req = builder.body(HttpBody::empty()).unwrap();
         svc.ready().await.unwrap().call(req).await.unwrap();
         seen.lock().unwrap().clone()
+    }
+
+    /// A token for `sub` signed by `sk`, naming `azp` as its agent client.
+    fn jwt_with_agent(sk: &SigningKey, sub: &str, azp: &str) -> String {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","kid":"kid-1"}"#);
+        let payload = serde_json::json!({ "sub": sub, "exp": 32_503_680_000i64, "azp": azp });
+        let input = format!("{header}.{}", URL_SAFE_NO_PAD.encode(payload.to_string()));
+        let signature = sk.sign(input.as_bytes()).to_bytes();
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
+    }
+
+    // A verified token names its agent; one without `azp`, or with an empty one, names none.
+    #[tokio::test]
+    async fn a_verified_token_names_its_agent() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let cache = preloaded_cache("kid-1", sk.verifying_key()).await;
+        let token = jwt_with_agent(&sk, "user-123", "onramp-mcp");
+        let seen = resolved(None, Some(cache.clone()), Some(&token)).await;
+        assert_eq!(seen, (Some("user-123".into()), Some("onramp-mcp".into())));
+
+        let phone = make_jwt(&sk, "kid-1", "user-123", 32_503_680_000);
+        let seen = resolved(None, Some(cache.clone()), Some(&phone)).await;
+        assert_eq!(seen, (Some("user-123".into()), None));
+
+        let empty = jwt_with_agent(&sk, "user-123", "");
+        assert_eq!(resolved(None, Some(cache), Some(&empty)).await.1, None);
+    }
+
+    // A token that does not verify gets neither a user nor an agent, whatever it claims.
+    #[tokio::test]
+    async fn a_forged_agent_token_gets_nothing() {
+        let signer = SigningKey::from_bytes(&[9u8; 32]);
+        let trusted = SigningKey::from_bytes(&[7u8; 32]);
+        let cache = preloaded_cache("kid-1", trusted.verifying_key()).await;
+        let forged = jwt_with_agent(&signer, "user-123", "onramp-mcp");
+        assert_eq!(resolved(None, Some(cache), Some(&forged)).await, (None, None));
+
+        let hatch = resolved(Some(dev_bypass()), None, Some("dev-secret-123")).await;
+        assert_eq!(hatch, (Some("dev-local".into()), None));
     }
 
     fn dev_bypass() -> DevBypass {

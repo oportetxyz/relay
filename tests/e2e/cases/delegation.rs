@@ -16,10 +16,12 @@ use relay::{
     rpc::RelayApiClient,
     signers::Eip712PayLoadSigner,
     types::{
-        Account, Call, IERC20,
-        IthacaAccount::{self, upgradeProxyAccountCall},
+        Account, Call, CallPermission, IERC20,
+        IthacaAccount::{self, SpendPeriod, upgradeProxyAccountCall},
         KeyType, KeyWith712Signer, Signature, SignedCall, VersionedContracts,
-        rpc::{Meta, PrepareCallsCapabilities, PrepareCallsParameters},
+        rpc::{
+            Meta, Permission, PrepareCallsCapabilities, PrepareCallsParameters, SpendPermission,
+        },
     },
 };
 use std::ops::Div;
@@ -622,9 +624,20 @@ async fn test_delegation_auto_upgrade_with_stored_account() -> eyre::Result<()> 
 /// Test that delegation upgrade is automatically added when EOA has legacy delegation
 #[tokio::test]
 async fn test_delegation_auto_upgrade() -> eyre::Result<()> {
+    delegation_auto_upgrade_with(KeyType::Secp256k1).await
+}
+
+/// An admin passkey, the key a phone account signs with, may make the upgrade self-call, so
+/// its bundle on a legacy delegation carries the upgrade and ends on the current one.
+#[tokio::test]
+async fn test_delegation_auto_upgrade_with_admin_passkey() -> eyre::Result<()> {
+    delegation_auto_upgrade_with(KeyType::WebAuthnP256).await
+}
+
+async fn delegation_auto_upgrade_with(key_type: KeyType) -> eyre::Result<()> {
     let env = Environment::setup().await.unwrap();
 
-    let admin_key = KeyWith712Signer::random_admin(KeyType::Secp256k1)?.unwrap();
+    let admin_key = KeyWith712Signer::random_admin(key_type)?.unwrap();
     upgrade_account_eagerly(&env, &[admin_key.to_authorized()], &admin_key, AuthKind::Auth).await?;
     let chain_capabilities = &env.relay_endpoint.get_capabilities(None).await?.0[&env.chain_id()];
 
@@ -701,6 +714,94 @@ async fn test_delegation_auto_upgrade() -> eyre::Result<()> {
         Account::new(env.eoa.address(), env.provider()).delegation_implementation().await?,
         Some(chain_capabilities.contracts.delegation_implementation.address),
         "Account delegation should be upgraded to the current delegation"
+    );
+
+    Ok(())
+}
+
+/// A session key may not run the upgrade self-call, so on a legacy delegation its bundle goes
+/// through without one, as it did before the upgrade was configured.
+#[tokio::test]
+async fn test_delegation_no_auto_upgrade_for_session_key() -> eyre::Result<()> {
+    let env = Environment::setup().await.unwrap();
+
+    let admin_key = KeyWith712Signer::random_admin(KeyType::Secp256k1)?.unwrap();
+    let session_key = KeyWith712Signer::random_session(KeyType::P256)?.unwrap().with_permissions(
+        [env.fee_token, env.erc20]
+            .into_iter()
+            .map(|token| {
+                Permission::Spend(SpendPermission {
+                    limit: U256::MAX,
+                    period: SpendPeriod::Day,
+                    token,
+                })
+            })
+            .chain([Permission::Call(CallPermission {
+                to: env.erc20,
+                selector: IERC20::transferCall::SELECTOR.into(),
+            })])
+            .collect(),
+    );
+    upgrade_account_eagerly(
+        &env,
+        &[admin_key.to_authorized(), session_key.to_authorized()],
+        &admin_key,
+        AuthKind::Auth,
+    )
+    .await?;
+    let chain_capabilities = &env.relay_endpoint.get_capabilities(None).await?.0[&env.chain_id()];
+    let legacy = chain_capabilities.contracts.legacy_delegations[0].address;
+
+    upgrade_delegation(&env, legacy).await;
+    env.provider()
+        .anvil_set_code(
+            env.eoa.address(),
+            Bytes::from(
+                [&EIP7702_DELEGATION_DESIGNATOR, env.get_legacy_delegation_proxy().as_slice()]
+                    .concat(),
+            ),
+        )
+        .await?;
+
+    let response = env
+        .relay_endpoint
+        .prepare_calls(PrepareCallsParameters {
+            from: Some(env.eoa.address()),
+            calls: vec![Call::transfer(env.erc20, Address::random(), U256::from(1))],
+            chain_id: env.chain_id(),
+            capabilities: PrepareCallsCapabilities {
+                authorize_keys: vec![],
+                revoke_keys: vec![],
+                meta: Meta { fee_payer: None, fee_token: Some(env.fee_token), nonce: None },
+                pre_calls: vec![],
+                pre_call: false,
+                required_funds: vec![],
+            },
+            state_overrides: Default::default(),
+            balance_overrides: Default::default(),
+            key: Some(session_key.to_call_key()),
+        })
+        .await?;
+
+    let calls = Vec::<Call>::abi_decode(
+        response.context.quote().unwrap().ty().quotes[0].intent.execution_data(),
+    )?;
+    assert_eq!(calls.len(), 1, "a session key's bundle carries no upgrade call");
+
+    let bundle_id = send_prepared_calls(
+        &env,
+        &session_key,
+        session_key.sign_payload_hash(response.digest).await?,
+        response.context,
+    )
+    .await?;
+    let status = await_calls_status(&env, bundle_id).await?;
+    assert!(status.status.is_confirmed(), "{status:?}");
+
+    assert_eq!(
+        Account::new(env.eoa.address(), env.provider()).delegation_implementation().await?,
+        Some(legacy),
+        "the account stays on the legacy implementation"
     );
 
     Ok(())

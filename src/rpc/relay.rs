@@ -72,7 +72,7 @@ use tokio::try_join;
 use tracing::{Instrument, Level, debug, error, info, instrument, span, warn};
 
 use crate::{
-    auth::{TokenWallets, VerifiedSub},
+    auth::{TokenWallets, VerifiedAgent, VerifiedSub},
     chains::{Chain, Chains},
     config::{FeePayerConfig, QuoteConfig},
     error::{AuthError, KeysError, QuoteError, RelayError},
@@ -1328,9 +1328,7 @@ impl Relay {
         let mut calls = request.calls.clone();
 
         // Check if upgrade is needed (only for delegated accounts)
-        if let Some(new_impl) = self.maybe_delegation_upgrade(delegation_implementation)? {
-            calls.push(Call::upgrade_proxy_account(new_impl));
-        }
+        let upgrade = self.maybe_delegation_upgrade(delegation_implementation)?;
 
         let mut additional_authorization = None;
 
@@ -1359,6 +1357,12 @@ impl Relay {
                 .await?
                 .ok_or(KeysError::UnknownKeyHash(key_hash))?
         };
+
+        // why: the upgrade is a self-call only an admin key may make; a session key's bundle
+        // would revert on it, so that bundle runs on the old implementation instead.
+        if let Some(new_impl) = upgrade.filter(|_| may_upgrade(&key)) {
+            calls.push(Call::upgrade_proxy_account(new_impl));
+        }
 
         // We only apply client-supplied state overrides on intents on the destination chain
         let (state_overrides, balance_overrides) = match intent_kind {
@@ -1539,19 +1543,25 @@ impl Relay {
             // send books the same one whatever credentials it arrives with.
             let sponsored = request.capabilities.meta.fee_payer.is_none()
                 && quotes.quotes.iter().any(|q| q.intent.total_payment_max_amount().is_zero());
-            quotes.quota_subject = sponsored
+            // why: each cost chain's own policy names its subject, which the hold below and the
+            // booking at landing both read.
+            (quotes.quota_subject, quotes.chain_quota_subjects) = sponsored
                 .then(|| {
-                    self.inner.sponsorship.resolve_quota_subject(
+                    self.inner.sponsorship.quote_subjects(
                         identity.root_eoa,
                         caller.user_id,
+                        caller.agent,
                         request.chain_id,
+                        quotes.quotes.iter().map(|q| q.chain_id),
                     )
                 })
-                .flatten();
+                .flatten()
+                .map(|(main, per_chain)| (Some(main), per_chain))
+                .unwrap_or_default();
 
             // Only now is the cost known. A quote that does not fit is offered to the user to
             // pay, the same as one the policy refused. One that can never be sent holds nothing.
-            if let Some(subject) = &quotes.quota_subject
+            if quotes.quota_subject.is_some()
                 && !quotes.quotes.iter().any(|q| q.has_deficits())
                 && !delegation_status.is_unknown()
                 && !self
@@ -1559,16 +1569,19 @@ impl Relay {
                     .sponsorship
                     .hold(
                         quotes.digest(),
-                        subject,
                         quotes
                             .quotes
                             .iter()
                             .filter(|q| q.intent.total_payment_max_amount().is_zero())
-                            .map(|q| SponsoredCost {
-                                chain_id: q.chain_id,
-                                gas_limit: q.tx_gas,
-                                max_fee_per_gas: q.native_fee_estimate.max_fee_per_gas,
-                                expected: q.expected_cost,
+                            .filter_map(|q| {
+                                let subject = quotes.quota_subject_on(q.chain_id)?.clone();
+                                let cost = SponsoredCost {
+                                    chain_id: q.chain_id,
+                                    gas_limit: q.tx_gas,
+                                    max_fee_per_gas: q.native_fee_estimate.max_fee_per_gas,
+                                    expected: q.expected_cost,
+                                };
+                                Some((subject, cost))
                             }),
                         false,
                         DateTime::<Utc>::from(quotes.ttl) + SPONSORSHIP_HOLD_MARGIN,
@@ -1929,12 +1942,19 @@ impl Relay {
         // the single-chain and multichain-funded paths below: when the policy
         // approves and the client supplied no fee_payer, the user's fee is zeroed
         // and the relay funder pays the on-chain gas.
+        let quota_user =
+            self.inner.sponsorship.quota_user(caller.user_id, caller.agent, request.chain_id);
         let sponsored = sponsorable
             && request.capabilities.meta.fee_payer.is_none()
             && self
                 .inner
                 .sponsorship
-                .is_sponsored(identity.root_eoa, caller.user_id, &request.calls, request.chain_id)
+                .is_sponsored(
+                    identity.root_eoa,
+                    quota_user.as_deref(),
+                    &request.calls,
+                    request.chain_id,
+                )
                 .await?;
         if sponsored && caller.wallets.is_some_and(|wallets| !wallets.permits(identity.root_eoa)) {
             return Err(RelayError::AddressNotInToken { eoa: identity.root_eoa }.into());
@@ -2485,6 +2505,7 @@ impl Relay {
                         fee_payer_quote,
                         key_metadata: Vec::new(),
                         quota_subject: None,
+                        chain_quota_subjects: Default::default(),
                     }
                     .with_merkle_payload(self.contracts())?,
                 ));
@@ -2563,6 +2584,7 @@ impl Relay {
                 fee_payer_quote: None,
                 key_metadata: Vec::new(),
                 quota_subject: None,
+                chain_quota_subjects: Default::default(),
             },
         ))
     }
@@ -2584,7 +2606,12 @@ impl Relay {
                 QuoteRole::User,
                 capabilities,
                 signature,
-                quotes.ty().quota_subject.clone().map(|subject| (subject, quotes.ty().digest())),
+                quotes
+                    .ty()
+                    .quotes
+                    .first()
+                    .and_then(|quote| quotes.ty().quota_subject_on(quote.chain_id))
+                    .map(|subject| (subject.clone(), quotes.ty().digest())),
             )
             .await?;
 
@@ -2653,7 +2680,6 @@ impl Relay {
 
         // last quote is the output intent
         let dst_idx = quotes.ty().quotes.len() - 1;
-        let quota_subject = quotes.ty().quota_subject.clone();
         let quotes_digest = quotes.ty().digest();
 
         let root = intents.root()?;
@@ -2673,7 +2699,10 @@ impl Relay {
                 QuoteRole::User,
                 capabilities.clone(),
                 signature,
-                quota_subject.clone().map(|subject| (subject, quotes_digest)),
+                quotes
+                    .ty()
+                    .quota_subject_on(quote.chain_id)
+                    .map(|subject| (subject.clone(), quotes_digest)),
             )
             .await
             .map(|tx| (idx, tx))
@@ -3112,9 +3141,12 @@ impl RelayApiServer for Relay {
         // Verified by the JWT auth layer (spawn.rs); absent when unauthenticated
         // or when no `auth` config is set, in which case quota falls back to
         // address-mode.
-        let user_id = ext.get::<VerifiedSub>().map(|sub| sub.0.as_str());
-        let wallets = ext.get::<TokenWallets>();
-        self.prepare_calls_inner(request, Caller { user_id, wallets }).await
+        let caller = Caller {
+            user_id: ext.get::<VerifiedSub>().map(|sub| sub.0.as_str()),
+            agent: ext.get::<VerifiedAgent>().map(|agent| agent.0.as_str()),
+            wallets: ext.get::<TokenWallets>(),
+        };
+        self.prepare_calls_inner(request, caller).await
     }
 
     async fn prepare_upgrade_account(
@@ -3962,7 +3994,12 @@ impl RelayApiServer for Relay {
     ) -> RpcResult<ExecutePreCallsResponse> {
         let ExecutePreCallsParameters { address: eoa, chain_id } = parameters;
         tracing::Span::current().record("eth.chain_id", chain_id);
-        let user_id = ext.get::<VerifiedSub>().map(|sub| sub.0.as_str());
+        let quota_user = self.inner.sponsorship.quota_user(
+            ext.get::<VerifiedSub>().map(|sub| sub.0.as_str()),
+            ext.get::<VerifiedAgent>().map(|agent| agent.0.as_str()),
+            chain_id,
+        );
+        let user_id = quota_user.as_deref();
         if ext.get::<TokenWallets>().is_some_and(|wallets| !wallets.permits(eoa)) {
             return Err(RelayError::AddressNotInToken { eoa }.into());
         }
@@ -4071,7 +4108,8 @@ impl RelayApiServer for Relay {
                 expected: U256::MAX,
             }];
             let until = Utc::now() + SENT_SPONSORSHIP_HOLD;
-            if !self.inner.sponsorship.hold(digest, subject, costs, true, until).await? {
+            let costs = costs.map(|cost| (subject.clone(), cost));
+            if !self.inner.sponsorship.hold(digest, costs, true, until).await? {
                 return Err(RelayError::PreCallsNotSponsored { eoa, chain: chain_id }.into());
             }
             // why: the signer would otherwise pay any price, and past this one the hold is no
@@ -4133,9 +4171,11 @@ impl RelayApiServer for Relay {
             return Err(RelayError::ReadRequiresAuth.into());
         };
 
+        let agent = ext.get::<VerifiedAgent>().map(|agent| agent.0.as_str());
+        let user_id = self.inner.sponsorship.quota_user(Some(sub.0.as_str()), agent, chain_id);
         self.inner
             .sponsorship
-            .quota_status(account, Some(sub.0.as_str()), chain_id)
+            .quota_status(account, user_id.as_deref(), chain_id)
             .await
             .map_err(RelayError::from)?
             .ok_or_else(|| RelayError::QuotaNeedsAccount.into())
@@ -4147,6 +4187,9 @@ impl RelayApiServer for Relay {
 struct Caller<'a> {
     /// The verified user id.
     user_id: Option<&'a str>,
+    /// The agent client the verified token names, for a quota of its own where a chain's
+    /// policy gives it one.
+    agent: Option<&'a str>,
     /// The addresses the caller's token lists, when that is being enforced.
     wallets: Option<&'a TokenWallets>,
 }
@@ -4458,10 +4501,30 @@ pub fn adjust_balance_for_decimals(balance: U256, from_decimals: u8, to_decimals
     if diff > 0 { balance / factor } else { balance * factor }
 }
 
+/// Whether `key` may run `upgradeProxyAccount`: the account lets only the EOA key or a super
+/// admin make a self-call, so a session key, hooked or not, may not.
+fn may_upgrade(key: &IntentKey<Key>) -> bool {
+    key.as_stored_key().is_none_or(|key| key.isSuperAdmin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::U40;
     use alloy::primitives::U256;
+
+    #[test]
+    fn only_an_admin_key_may_upgrade() {
+        assert!(may_upgrade(&IntentKey::EoaRootKey));
+        assert!(may_upgrade(&IntentKey::StoredKey(Key::webauthn(Bytes::new(), U40::ZERO, true))));
+        // A hooked key is a session key to the relay: its policy lives on chain only.
+        assert!(!may_upgrade(&IntentKey::StoredKey(Key::p256(Bytes::new(), U40::ZERO, false))));
+        assert!(!may_upgrade(&IntentKey::StoredKey(Key::secp256k1(
+            Address::ZERO,
+            U40::ZERO,
+            false
+        ))));
+    }
 
     #[test]
     fn test_adjust_balance_for_decimals() {

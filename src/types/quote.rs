@@ -28,6 +28,10 @@ const FEE_PAYER_QUOTE_TAG: &[u8] = b"relay.quotes.feePayerQuote";
 /// [`FEE_PAYER_QUOTE_TAG`] does. The subject is hashed so what follows the tag has a fixed length.
 const QUOTA_SUBJECT_TAG: &[u8] = b"relay.quotes.quotaSubject";
 
+/// Separates each chain's own quota subject from the rest of [`Quotes::digest`], as
+/// [`QUOTA_SUBJECT_TAG`] does.
+const CHAIN_QUOTA_SUBJECT_TAG: &[u8] = b"relay.quotes.chainQuotaSubject";
+
 /// A set of quotes from the relay with a set of intents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +59,12 @@ pub struct Quotes {
     /// quotes are not sponsored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_subject: Option<QuotaSubject>,
+    /// The subject on each chain whose policy names another one than `quota_subject`, which
+    /// is the request chain's: chains can differ in `quota_key` and `agent_quota`. Pairs in
+    /// chain order, not a map, since a JSON map's keys are strings that a `serde_json::Value`
+    /// does not read back as chain ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_quota_subjects: Vec<(ChainId, QuotaSubject)>,
 }
 
 impl Quotes {
@@ -92,6 +102,16 @@ impl Quotes {
             self.quotes.first()?.intent.payment_token(),
             self.quotes.iter().map(|quote| quote.intent.total_payment_max_amount()).sum(),
         ))
+    }
+
+    /// Who sponsorship on `chain_id` counts against: that chain's own subject, else the
+    /// request chain's. `None` when the quotes are not sponsored.
+    pub fn quota_subject_on(&self, chain_id: ChainId) -> Option<&QuotaSubject> {
+        self.quota_subject.as_ref()?;
+        self.chain_quota_subjects
+            .iter()
+            .find_map(|(chain, subject)| (*chain == chain_id).then_some(subject))
+            .or(self.quota_subject.as_ref())
     }
 
     /// Add a signature turning the quotes into a [`SignedQuotes`].
@@ -132,6 +152,12 @@ impl Quotes {
         // Nothing is added when there is none, so unsponsored quotes hash as before.
         if let Some(subject) = &self.quota_subject {
             hasher.update(QUOTA_SUBJECT_TAG);
+            hasher.update(keccak256(subject.as_str()));
+        }
+        // why: same as the subject.
+        for (chain_id, subject) in &self.chain_quota_subjects {
+            hasher.update(CHAIN_QUOTA_SUBJECT_TAG);
+            hasher.update(chain_id.to_be_bytes());
             hasher.update(keccak256(subject.as_str()));
         }
         hasher.finalize()
@@ -399,6 +425,7 @@ mod tests {
             fee_payer_quote: None,
             key_metadata: vec![],
             quota_subject: None,
+            chain_quota_subjects: Default::default(),
         }
     }
 
@@ -421,6 +448,36 @@ mod tests {
             b256!("0x805746c411c61d0aeed6e1c0674bacc504d663c68b148f0ec8adaba2b5d6eff1"),
             "sponsored multichain"
         );
+    }
+
+    /// Digests and serializations taken at b30262a9, before quotes carried a subject per chain.
+    /// A sponsored quote whose chains all name one subject must not change by a byte.
+    #[test]
+    fn a_quote_with_one_subject_is_unchanged() {
+        let subject = Some(QuotaSubject::new("sub-7f3a"));
+        let single = Quotes { quota_subject: subject.clone(), ..fixed_quotes(0, None) };
+        let mut multi =
+            Quotes { quota_subject: subject, ..fixed_quotes(0, Some(B256::repeat_byte(3))) };
+        let mut second = fixed_quote(0);
+        second.chain_id = 8453;
+        multi.quotes.push(second);
+
+        let pinned = [
+            (
+                single,
+                b256!("0x6c3930342956fc039dab160bd52ea0dd5b82895feb355030386d582474ae9de2"),
+                b256!("0x8912b0290c56ec6a7ccc0c6cc83ce9edc39c829ffc095accf96fe75696761e56"),
+            ),
+            (
+                multi,
+                b256!("0x1b2881808f98e9180307a9c9a964f5d0c09bbd35c72321fd0ee64d22d54375ba"),
+                b256!("0xf65abae981f2a2172b6ec3b6138068b2cc1ce2f0366bcf0b139d3bd5ae3cc1cb"),
+            ),
+        ];
+        for (quotes, digest, wire) in pinned {
+            assert_eq!(quotes.digest(), digest);
+            assert_eq!(keccak256(serde_json::to_string(&quotes).unwrap()), wire);
+        }
     }
 
     fn sign(quotes: Quotes) -> (Address, serde_json::Value) {
@@ -503,6 +560,39 @@ mod tests {
         assert_ne!(recover(moved), signer, "moved into the root");
     }
 
+    // A chain's own subject is signed like the request chain's, and a chain without one
+    // falls back to it. Unsponsored quotes have no subject on any chain.
+    #[test]
+    fn chain_quota_subjects_are_bound_to_the_signature() {
+        let main = Some(QuotaSubject::new("sub-7f3a"));
+        let base = Quotes { quota_subject: main, ..fixed_quotes(0, None) };
+        let quotes = Quotes {
+            chain_quota_subjects: vec![(8453, QuotaSubject::new("agent-x"))],
+            ..base.clone()
+        };
+        assert_ne!(quotes.digest(), base.digest());
+        assert_eq!(quotes.quota_subject_on(8453).map(QuotaSubject::as_str), Some("agent-x"));
+        assert_eq!(quotes.quota_subject_on(1).map(QuotaSubject::as_str), Some("sub-7f3a"));
+        let unsponsored = Quotes { quota_subject: None, ..quotes.clone() };
+        assert_eq!(unsponsored.quota_subject_on(8453), None);
+
+        let (signer, wire) = sign(quotes);
+        assert_eq!(wire["chainQuotaSubjects"], serde_json::json!([[8453, "agent-x"]]));
+        assert_eq!(recover(wire.clone()), signer, "the quote as signed verifies");
+
+        let mut stripped = wire.clone();
+        stripped.as_object_mut().unwrap().remove("chainQuotaSubjects");
+        assert_ne!(recover(stripped), signer, "stripped");
+
+        let mut swapped = wire.clone();
+        swapped["chainQuotaSubjects"][0][1] = "sub-7f3a".into();
+        assert_ne!(recover(swapped), signer, "swapped");
+
+        let mut moved = wire;
+        moved["chainQuotaSubjects"][0][0] = 1.into();
+        assert_ne!(recover(moved), signer, "moved to another chain");
+    }
+
     #[test]
     fn fund_transfers_are_refused_on_a_fee_payer_quote() {
         let mut quote = fixed_quote(300);
@@ -528,6 +618,7 @@ mod tests {
             fee_payer_quote: None,
             key_metadata: vec![],
             quota_subject: None,
+            chain_quota_subjects: Default::default(),
         };
 
         // The digest as computed before key metadata existed, so quotes signed by an older

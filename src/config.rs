@@ -182,6 +182,37 @@ pub struct AuthConfig {
     /// without the claim is refused too, and the dev hatch has no token to check. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enforce_wallet_claim: bool,
+    /// The `aud` a bearer token must name (as its one audience or one in its list): one string,
+    /// or a list where naming any entry passes. `None` (default) checks no audience, as before
+    /// the setting existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<Audience>,
+}
+
+/// One accepted token audience, or a list of them (e.g. the agent's and the phone's).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Audience {
+    /// A single accepted audience.
+    One(String),
+    /// Several accepted audiences; a token naming any of them passes.
+    Many(Vec<String>),
+}
+
+impl Audience {
+    /// Every accepted audience.
+    pub fn values(&self) -> &[String] {
+        match self {
+            Self::One(aud) => std::slice::from_ref(aud),
+            Self::Many(auds) => auds,
+        }
+    }
+}
+
+impl From<&str> for Audience {
+    fn from(aud: &str) -> Self {
+        Self::One(aud.to_string())
+    }
 }
 
 impl RelayConfig {
@@ -1116,6 +1147,18 @@ mod tests {
     use crate::types::{AssetDescriptor, AssetUid};
     use alloy::primitives::uint;
     use std::collections::HashMap;
+
+    // `auth.audience` reads as one string or a list, and is absent when not set.
+    #[test]
+    fn auth_audience_is_one_string_or_a_list() {
+        let read = |yaml: &str| serde_yaml::from_str::<AuthConfig>(yaml).unwrap().audience;
+        assert_eq!(read("jwks_url: u"), None);
+        assert_eq!(read("jwks_url: u\naudience: a"), Some(Audience::One("a".into())));
+        assert_eq!(
+            read("jwks_url: u\naudience: [a, b]"),
+            Some(Audience::Many(vec!["a".into(), "b".into()]))
+        );
+    }
 
     #[test]
     fn test_config_v21_yaml() {

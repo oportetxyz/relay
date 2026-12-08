@@ -268,7 +268,10 @@ pub async fn try_spawn(config: RelayConfig, skip_diagnostics: bool) -> eyre::Res
     // LOCAL-ONLY static escape hatch (already asserted mainnet-safe at boot). No
     // `auth` config = pass-through (address-mode quota).
     let jwt_auth = {
-        let cache = config.auth.as_ref().map(|auth| JwksCache::new(auth.jwks_url.clone()));
+        let cache = config
+            .auth
+            .as_ref()
+            .map(|auth| JwksCache::new(auth.jwks_url.clone()).with_audience(auth.audience.clone()));
         let dev = config.auth.as_ref().and_then(|auth| {
             auth.dev_api_key.as_ref().map(|key| DevBypass {
                 api_key: key.clone(),
@@ -471,6 +474,7 @@ mod tests {
                 jwks_url: "http://127.0.0.1:1/jwks".to_string(),
                 dev_api_key: Some("dev-secret".to_string()),
                 dev_subject: dev_subject.map(str::to_owned),
+                audience: None,
             }),
             ..Default::default()
         };

@@ -1011,6 +1011,7 @@ mod tests {
                 fee_payer_quote: None,
                 key_metadata: Vec::new(),
                 quota_subject: None,
+                chain_quota_subjects: Default::default(),
             }
             .into_signed(signer.sign_hash(&B256::ZERO).await?),
         ));
