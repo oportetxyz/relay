@@ -2908,19 +2908,9 @@ impl RelayApiServer for Relay {
 
         // why: a signer stuck behind a lost nonce answered "rpc ok" for 76 minutes (ENG-414).
         // Only here, not in `ready`: a deploy must still go live, since a restart is one way out.
-        let stalled = self
-            .chains()
-            .flat_map(|chain| {
-                chain
-                    .transactions()
-                    .stalled_signers()
-                    .into_iter()
-                    .map(|signer| (chain.id(), signer))
-            })
-            .collect::<Vec<_>>();
-        if !stalled.is_empty() {
-            error!(?stalled, "health check failing: signers stalled");
-            return Err(RelayError::StalledSigners { stalled }.into());
+        // The signer's own stall check logs which one, once per reading, not once per probe.
+        if self.chains().any(|chain| !chain.transactions().stalled_signers().is_empty()) {
+            return Err(RelayError::StalledSigner.into());
         }
 
         if chains_ok && self.check_db_health().await {

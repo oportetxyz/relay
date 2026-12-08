@@ -45,7 +45,7 @@ use futures_util::{
 use metrics::gauge;
 use opentelemetry::trace::{SpanKind, TraceContextExt};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt::Display,
     pin::Pin,
     sync::{
@@ -659,7 +659,13 @@ impl Signer {
 
                 // If we've failed to send the transaction, start closing the nonce gap to make sure
                 // we occupy the chosen nonce.
-                self.close_nonce_gap(tx.nonce(), Some(tx.fees())).await;
+                if !self.close_nonce_gap(tx.nonce(), Some(tx.fees())).await {
+                    // why: the nonce is still free, so the signed transaction can still land. A
+                    // failure now could report an intent that executes. It stays pending in
+                    // storage, is watched again on restart, and the stall check reports it.
+                    error!(tx_id = %tx.id(), nonce = tx.nonce(), signer = %self.address(), chain_id = %self.chain_id, "nonce gap left open, keeping the transaction pending");
+                    return Ok(());
+                }
 
                 // After making sure that the nonce is occupied, check if it was occupied by one of
                 // the transactions sent before.
@@ -823,7 +829,7 @@ impl Signer {
     }
 
     /// Closes the nonce gap at `nonce` by occupying it with an empty transaction to the signer
-    /// itself.
+    /// itself. Returns whether the chain moved past `nonce`.
     ///
     /// This can be called in 2 cases:
     ///     1. We failed to send a transaction. This is very unlikely, and if happens, hard to
@@ -832,38 +838,28 @@ impl Signer {
     ///        transaction wa successfully broadcasted but never confirmed likely causing a nonce
     ///        gap.
     ///
-    /// Each round fills from the chain's next nonce up to `nonce`, since a missing lower nonce
-    /// keeps `nonce` from ever landing (ENG-414: a lost nonce 18 held nonce 19 for 76 minutes).
-    /// Lower nonces held by this relay's own pending transactions are left to their watchers. A
-    /// filler resent at a nonce bumps its own last fee, up to a ceiling over the estimate, and the
-    /// rounds are capped: past them the gap stays open and the stall check reports the signer.
+    /// A missing lower nonce keeps `nonce` from ever landing (ENG-414: a lost nonce 18 held
+    /// nonce 19 for 76 minutes), so each round also fills the empty nonces below it, see
+    /// [`Self::send_gap_fillers`]. The filler at `nonce` outbids only what the node refused it
+    /// over, up to a ceiling over the estimate. The rounds are capped: past them the gap stays
+    /// open, the caller keeps its transaction pending, and the stall check reports the signer.
     #[instrument(skip_all, fields(signer = %self.address(), chain_id = %self.chain_id, %nonce))]
-    async fn close_nonce_gap(&self, nonce: u64, min_fees: Option<Eip1559Estimation>) {
+    async fn close_nonce_gap(&self, nonce: u64, min_fees: Option<Eip1559Estimation>) -> bool {
         self.metrics.detected_nonce_gaps.increment(1);
         warn!(signer = %self.address(), chain_id = %self.chain_id, %nonce, "closing nonce gap");
 
-        // Fees last sent at each nonce, which a filler there must outbid. Seeded with the fees of
-        // the transaction the gap belongs to, since that one may still sit in the pool.
-        let mut last_sent: BTreeMap<u64, Eip1559Estimation> = BTreeMap::new();
-        if let Some(min_fees) = min_fees {
-            last_sent.insert(nonce, min_fees);
-        }
+        // What sits at `nonce` as far as this closer knows: at first the transaction the gap
+        // belongs to, which may still be pooled.
+        let mut target = min_fees.map(TargetFiller::Outbid);
 
         for attempt in 1..=GAP_CLOSE_ROUNDS {
             match self.provider.get_transaction_count(self.address()).await {
                 Ok(chain_nonce) if chain_nonce > nonce => {
                     info!(signer = %self.address(), chain_id = %self.chain_id, %nonce, %chain_nonce, "nonce gap closed");
                     self.metrics.closed_nonce_gaps.increment(1);
-                    return;
+                    return true;
                 }
-                Ok(chain_nonce) => {
-                    if let Err(err) =
-                        self.send_gap_fillers(chain_nonce, nonce, &mut last_sent).await
-                    {
-                        self.metrics.nonce_gap_errors.increment(1);
-                        error!(signer = %self.address(), chain_id = %self.chain_id, %nonce, %err, attempt, "failed to send nonce gap fillers");
-                    }
-                }
+                Ok(chain_nonce) => self.send_gap_fillers(chain_nonce, nonce, &mut target).await,
                 Err(err) => {
                     self.metrics.nonce_gap_errors.increment(1);
                     error!(signer = %self.address(), chain_id = %self.chain_id, %nonce, %err, attempt, "failed to read the chain nonce while closing a gap");
@@ -873,7 +869,7 @@ impl Signer {
             if self.wait_for_chain_nonce_past(nonce).await {
                 info!(signer = %self.address(), chain_id = %self.chain_id, %nonce, attempt, "nonce gap closed");
                 self.metrics.closed_nonce_gaps.increment(1);
-                return;
+                return true;
             }
 
             self.metrics.nonce_gap_errors.increment(1);
@@ -882,52 +878,100 @@ impl Signer {
 
         self.metrics.unclosed_nonce_gaps.increment(1);
         error!(signer = %self.address(), chain_id = %self.chain_id, %nonce, rounds = GAP_CLOSE_ROUNDS, "gave up closing a nonce gap, the signer stays stuck until it is filled");
+        false
     }
 
-    /// Sends one empty transaction at every nonce from `chain_nonce` to `nonce` that is not held
-    /// by another of this relay's pending transactions.
+    /// One round of fillers: the empty nonces below `nonce`, then `nonce` itself. A failure at
+    /// one nonce is logged and the rest still go out, the target always.
     async fn send_gap_fillers(
         &self,
         chain_nonce: u64,
         nonce: u64,
-        last_sent: &mut BTreeMap<u64, Eip1559Estimation>,
-    ) -> Result<(), SignerError> {
-        let estimate = self.estimate_eip1559_fees().await?;
+        target: &mut Option<TargetFiller>,
+    ) {
+        let estimate = match self.estimate_eip1559_fees().await {
+            Ok(estimate) => estimate,
+            Err(err) => {
+                self.metrics.nonce_gap_errors.increment(1);
+                error!(signer = %self.address(), chain_id = %self.chain_id, %nonce, %err, "failed to estimate fees while closing a gap");
+                return;
+            }
+        };
         // Estimated, not 21000: Arbitrum chains charge the L1 data fee as extra gas,
         // so a plain transfer there needs more than the intrinsic 21000.
-        let gas_limit = self
+        let gas_limit = match self
             .provider
             .estimate_gas(TransactionRequest::default().from(self.address()).to(self.address()))
-            .await?;
+            .await
+        {
+            Ok(gas_limit) => gas_limit,
+            Err(err) => {
+                self.metrics.nonce_gap_errors.increment(1);
+                error!(signer = %self.address(), chain_id = %self.chain_id, %nonce, %err, "failed to estimate gas while closing a gap");
+                return;
+            }
+        };
 
-        // why: a pending transaction of ours has a watcher that resends it, and a filler would
-        // turn an intent that can still land into a failure. A failed read skips nothing: an
-        // unbumped filler cannot replace a pooled transaction, only fill an empty nonce.
+        for lower in self.empty_lower_nonces(chain_nonce, nonce).await {
+            // why: the plain estimate and never a bump, so a filler only takes a nonce nothing
+            // holds. One the node refuses is left to whatever holds it.
+            if let Err(err) = self.send_gap_filler(lower, estimate, gas_limit).await {
+                self.metrics.nonce_gap_errors.increment(1);
+                error!(signer = %self.address(), chain_id = %self.chain_id, nonce = lower, %err, "failed to send a lower nonce gap filler");
+            }
+        }
+
+        let fees = target_filler_fees(estimate, *target);
+        match self.send_gap_filler(nonce, fees, gas_limit).await {
+            Ok(true) => *target = Some(TargetFiller::Pooled(fees)),
+            // Refused over something priced higher: outbid it next round.
+            Ok(false) => *target = Some(TargetFiller::Outbid(fees)),
+            Err(err) => {
+                self.metrics.nonce_gap_errors.increment(1);
+                error!(signer = %self.address(), chain_id = %self.chain_id, %nonce, %err, "failed to send the nonce gap filler");
+            }
+        }
+    }
+
+    /// Nonces below `nonce` that nothing holds, so a filler can only take an empty slot.
+    ///
+    /// The node's pending nonce counts every nonce pooled without a gap from the chain's, so only
+    /// nonces from it up are empty (ENG-414: latest 18, pending 18, 19 queued). Of those, the
+    /// ones this relay stored as pending are left to their watchers, which resend them. When
+    /// either read fails no lower nonce is filled that round.
+    async fn empty_lower_nonces(&self, chain_nonce: u64, nonce: u64) -> Vec<u64> {
+        let pending_nonce = match self
+            .provider
+            .get_transaction_count(self.address())
+            .pending()
+            .await
+        {
+            Ok(pending_nonce) => pending_nonce,
+            Err(err) => {
+                warn!(signer = %self.address(), chain_id = %self.chain_id, %err, "failed to read the pending nonce while closing a gap");
+                return Vec::new();
+            }
+        };
         let own: BTreeSet<u64> = match self
             .storage
             .read_pending_transactions(self.address(), self.chain_id)
             .await
         {
-            Ok(pending) => pending.iter().map(|tx| tx.nonce()).filter(|n| *n != nonce).collect(),
+            Ok(pending) => pending.iter().map(|tx| tx.nonce()).collect(),
             Err(err) => {
                 warn!(signer = %self.address(), chain_id = %self.chain_id, %err, "failed to read pending transactions while closing a gap");
-                BTreeSet::new()
+                return Vec::new();
             }
         };
 
-        let lower = (chain_nonce..nonce).filter(|n| !own.contains(n)).take(MAX_GAP_FILLERS);
-        for filler_nonce in lower.chain(std::iter::once(nonce)) {
-            let fees = gap_filler_fees(estimate, last_sent.get(&filler_nonce).copied());
-            if self.send_gap_filler(filler_nonce, fees, gas_limit).await? {
-                last_sent.insert(filler_nonce, fees);
-            }
-        }
-
-        Ok(())
+        (chain_nonce.max(pending_nonce)..nonce)
+            .filter(|n| !own.contains(n))
+            .take(MAX_GAP_FILLERS)
+            .collect()
     }
 
     /// Signs and sends one empty transaction at `nonce`. `false` when the node refused it because
-    /// the nonce is already taken, in the pool or on chain, which leaves nothing to fill there.
+    /// the nonce is already taken, in the pool or on chain.
     async fn send_gap_filler(
         &self,
         nonce: u64,
@@ -1639,6 +1683,33 @@ const MAX_GAP_FILLERS: usize = 64;
 /// nonce and is refused where something is already pooled.
 const GAP_FEE_CEILING: u128 = 4;
 
+/// What a gap closer knows sits at the nonce it closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetFiller {
+    /// Something the node holds over these fees: the gap's own transaction, or a filler refused
+    /// as underpriced at them.
+    Outbid(Eip1559Estimation),
+    /// This closer's own filler, accepted at these fees.
+    Pooled(Eip1559Estimation),
+}
+
+/// Fees for the filler at the nonce being closed. Its own pooled filler is resent as it is while
+/// the market has not passed it, so concurrent rounds do not ratchet it up.
+fn target_filler_fees(
+    estimate: Eip1559Estimation,
+    target: Option<TargetFiller>,
+) -> Eip1559Estimation {
+    match target {
+        None => estimate,
+        Some(TargetFiller::Pooled(ours)) if ours.max_fee_per_gas >= estimate.max_fee_per_gas => {
+            ours
+        }
+        Some(TargetFiller::Pooled(held) | TargetFiller::Outbid(held)) => {
+            gap_filler_fees(estimate, Some(held))
+        }
+    }
+}
+
 /// Fees for a gap filler: the current estimate, or a replacement bump over what was last sent at
 /// that nonce when that is higher and under [`GAP_FEE_CEILING`] times the estimate.
 fn gap_filler_fees(
@@ -1731,6 +1802,28 @@ mod tests {
         }
         // Past the ceiling the plain estimate goes out, which only fills an empty nonce.
         assert_eq!(gap_filler_fees(estimate, Some(fees(39_000_000, 1_000_000))), estimate);
+    }
+
+    #[test]
+    fn the_target_filler_is_resent_as_is_until_the_market_passes_it() {
+        let estimate = fees(10_000_000, 1_000_000);
+        let ours = fees(12_000_000, 1_200_000);
+
+        // Accepted and still above the estimate: no ratchet between rounds.
+        assert_eq!(target_filler_fees(estimate, Some(TargetFiller::Pooled(ours))), ours);
+
+        // The estimate moved past it: a replacement bump.
+        let higher = fees(15_000_000, 1_000_000);
+        let next = target_filler_fees(higher, Some(TargetFiller::Pooled(ours)));
+        assert!(next.max_fee_per_gas >= ours.max_fee_per_gas * 110 / 100);
+        assert!(next.max_fee_per_gas >= higher.max_fee_per_gas);
+
+        // Refused over something pooled: outbid what was tried.
+        let outbid = target_filler_fees(estimate, Some(TargetFiller::Outbid(ours)));
+        assert!(outbid.max_fee_per_gas >= ours.max_fee_per_gas * 110 / 100);
+
+        // Nothing known there: the estimate.
+        assert_eq!(target_filler_fees(estimate, None), estimate);
     }
 
     #[test]

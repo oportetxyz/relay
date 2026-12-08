@@ -959,7 +959,7 @@ async fn a_stalled_signer_fails_health() -> eyre::Result<()> {
     })
     .await
     .expect("health stayed ok with a stalled signer");
-    assert!(failing.to_string().contains("stalled signers"), "{failing}");
+    assert!(failing.to_string().contains("signer stalled"), "{failing}");
 
     env.enable_mining().await;
     env.mine_block().await;
