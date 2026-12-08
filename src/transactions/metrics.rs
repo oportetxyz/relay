@@ -62,6 +62,13 @@ pub struct SignerMetrics {
     pub detected_nonce_gaps: Counter,
     /// Number of closed nonce gaps
     pub closed_nonce_gaps: Counter,
+    /// Failed rounds of closing a nonce gap. Several in a row mean the signer is stuck.
+    pub nonce_gap_errors: Counter,
+    /// Nonce gaps given up on after every round. The signer stays stuck until one is filled.
+    pub unclosed_nonce_gaps: Counter,
+    /// 1 while the signer's chain nonce has not moved for the stall threshold with work in
+    /// flight, else 0.
+    pub stalled: Gauge,
     /// Duration of polling the signer task, in nanoseconds.
     pub poll_duration: Histogram,
     /// Gas spent on transactions.
@@ -89,6 +96,9 @@ impl SignerMetrics {
             confirmation_time: histogram!("signer.confirmation_time", "address" => address.to_string(), "chain_id" => chain_id.to_string()),
             detected_nonce_gaps: counter!("signer.detected_nonce_gaps", "address" => address.to_string(), "chain_id" => chain_id.to_string()),
             closed_nonce_gaps: counter!("signer.closed_nonce_gaps", "address" => address.to_string(), "chain_id" => chain_id.to_string()),
+            nonce_gap_errors: counter!("signer.nonce_gap_errors", "address" => address.to_string(), "chain_id" => chain_id.to_string()),
+            unclosed_nonce_gaps: counter!("signer.unclosed_nonce_gaps", "address" => address.to_string(), "chain_id" => chain_id.to_string()),
+            stalled: gauge!("signer.stalled", "address" => address.to_string(), "chain_id" => chain_id.to_string()),
             poll_duration: histogram!("signer.poll_duration", "address" => address.to_string(), "chain_id" => chain_id.to_string()),
             gas_spent: gauge!("signer.gas_spent", "address" => address.to_string(), "chain_id" => chain_id.to_string()),
             native_spent: gauge!("signer.native_spent", "address" => address.to_string(), "chain_id" => chain_id.to_string()),

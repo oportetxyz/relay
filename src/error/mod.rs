@@ -140,6 +140,12 @@ pub enum RelayError {
         /// List of unhealthy chain IDs.
         unhealthy_chains: Vec<ChainId>,
     },
+    /// Signers whose nonce has stopped moving with transactions in flight.
+    #[error("service is unhealthy: stalled signers {stalled:?}")]
+    StalledSigners {
+        /// Each stalled signer, as chain id and address.
+        stalled: Vec<(ChainId, Address)>,
+    },
     /// An internal error occurred.
     #[error(transparent)]
     InternalError(#[from] eyre::Error),
@@ -222,6 +228,7 @@ impl From<RelayError> for jsonrpsee::types::error::ErrorObject<'static> {
             | RelayError::ContractError(_)
             | RelayError::Unhealthy
             | RelayError::UnhealthyReport { .. }
+            | RelayError::StalledSigners { .. }
             | RelayError::InternalError(_)
             | RelayError::Settlement(_) => internal_rpc(err.to_string()),
         }

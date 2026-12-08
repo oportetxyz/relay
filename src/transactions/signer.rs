@@ -45,6 +45,7 @@ use futures_util::{
 use metrics::gauge;
 use opentelemetry::trace::{SpanKind, TraceContextExt};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fmt::Display,
     pin::Pin,
     sync::{
@@ -55,7 +56,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, task::JoinSet};
-use tracing::{Level, Span, debug, error, info, instrument, span, trace, warn};
+use tracing::{Level, Span, debug, error, info, instrument, span, warn};
 use tracing_futures::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -168,6 +169,8 @@ pub struct SignerInner {
     fees: FeeConfig,
     /// Handle to the asset info service.
     asset_info: AssetInfoServiceHandle,
+    /// Signers of this chain whose nonce has stopped moving, shared with the service handle.
+    stalled_signers: StalledSigners,
 }
 
 /// How many times a receipt is read before the read counts as failed.
@@ -205,6 +208,7 @@ impl Signer {
         funder: Address,
         fees: FeeConfig,
         asset_info: AssetInfoServiceHandle,
+        stalled_signers: StalledSigners,
     ) -> eyre::Result<Self> {
         let address = signer.address();
         let wallet = EthereumWallet::new(signer.0);
@@ -251,6 +255,7 @@ impl Signer {
             funder,
             fees,
             asset_info,
+            stalled_signers,
         };
         Ok(Self { inner: Arc::new(inner) })
     }
@@ -490,13 +495,13 @@ impl Signer {
     async fn send_transaction(&self, tx: &TxEnvelope) -> Result<(), SignerError> {
         match self.provider.send_raw_transaction(&tx.encoded_2718()).await {
             Ok(_) => {
-                trace!(tx_hash = %tx.hash(), nonce = %tx.nonce(), "Sent transaction");
+                info!(signer = %self.address(), chain_id = %self.chain_id, nonce = %tx.nonce(), tx_hash = %tx.hash(), "Sent transaction");
                 Ok(())
             }
             // The node already holds this exact transaction, e.g. from an earlier attempt whose
             // response was lost and retried, so it is sent.
             Err(err) if err.is_already_known() => {
-                debug!(tx_hash = %tx.hash(), nonce = %tx.nonce(), "Transaction already known");
+                info!(signer = %self.address(), chain_id = %self.chain_id, nonce = %tx.nonce(), tx_hash = %tx.hash(), "Transaction already known");
                 Ok(())
             }
             Err(err) => {
@@ -524,14 +529,14 @@ impl Signer {
         );
         match tokio::time::timeout(self.watch_window(), request).await {
             Ok(Ok(receipt)) => {
-                trace!(tx_hash = %tx.hash(), nonce = %tx.nonce(), "Sent transaction, got receipt");
+                info!(signer = %self.address(), chain_id = %self.chain_id, nonce = %tx.nonce(), tx_hash = %tx.hash(), "Sent transaction, got receipt");
                 Ok(Some(receipt))
             }
             // Pooled but not included in time (EIP-7966 answers with code 4), or already pooled.
             Ok(Err(err))
                 if err.is_already_known() || err.as_error_resp().is_some_and(|e| e.code == 4) =>
             {
-                debug!(tx_hash = %tx.hash(), nonce = %tx.nonce(), %err, "No receipt from sync send");
+                info!(signer = %self.address(), chain_id = %self.chain_id, nonce = %tx.nonce(), tx_hash = %tx.hash(), %err, "Sent transaction, no receipt from sync send");
                 Ok(None)
             }
             Ok(Err(err)) => {
@@ -545,7 +550,10 @@ impl Signer {
                 Err(err.into())
             }
             // No answer in time. The transaction may be pooled, so it is watched like a sent one.
-            Err(_) => Ok(None),
+            Err(_) => {
+                info!(signer = %self.address(), chain_id = %self.chain_id, nonce = %tx.nonce(), tx_hash = %tx.hash(), "Sent transaction, no answer to the sync send in time");
+                Ok(None)
+            }
         }
     }
 
@@ -621,7 +629,7 @@ impl Signer {
                     .await?;
                 last_sent_at = Instant::now();
             } else {
-                trace!("was not able to wait for tx confirmation, attempting to resend");
+                info!(signer = %self.address(), chain_id = %self.chain_id, nonce = %best_tx.nonce(), tx_hash = %best_tx.tx_hash(), "Resending transaction");
                 if let Err(err) = self.provider.send_raw_transaction(&best_tx.encoded_2718()).await
                     // we need to ignore errors:
                     //      if the tx is already known then the tx is still pooled and waiting for inclusion
@@ -814,7 +822,8 @@ impl Signer {
         }
     }
 
-    /// Closes the nonce gap by sending a dummy transaction to the signer.
+    /// Closes the nonce gap at `nonce` by occupying it with an empty transaction to the signer
+    /// itself.
     ///
     /// This can be called in 2 cases:
     ///     1. We failed to send a transaction. This is very unlikely, and if happens, hard to
@@ -822,78 +831,182 @@ impl Signer {
     ///     2. We failed to wait for a transaction to be mined. This is more likely, and means that
     ///        transaction wa successfully broadcasted but never confirmed likely causing a nonce
     ///        gap.
+    ///
+    /// Each round fills from the chain's next nonce up to `nonce`, since a missing lower nonce
+    /// keeps `nonce` from ever landing (ENG-414: a lost nonce 18 held nonce 19 for 76 minutes).
+    /// Lower nonces held by this relay's own pending transactions are left to their watchers. A
+    /// filler resent at a nonce bumps its own last fee, up to a ceiling over the estimate, and the
+    /// rounds are capped: past them the gap stays open and the stall check reports the signer.
     #[instrument(skip_all, fields(signer = %self.address(), chain_id = %self.chain_id, %nonce))]
     async fn close_nonce_gap(&self, nonce: u64, min_fees: Option<Eip1559Estimation>) {
         self.metrics.detected_nonce_gaps.increment(1);
+        warn!(signer = %self.address(), chain_id = %self.chain_id, %nonce, "closing nonce gap");
 
-        let try_close = || async {
-            let fee_estimate =
-                self.estimate_eip1559_fees().await.map_err(|e| (e.into(), B256::ZERO))?;
-
-            let (max_fee, max_tip) = if let Some(min_fees) = min_fees {
-                // If we are provided with `min_fees`, this means, we are going to replace some
-                // existing transaction. Nodes usually require us to bump the fees by some margin to
-                // replace a transaction, so we are enforcing that assigned fees are not too low.
-                let min_fee = min_fees.max_fee_per_gas * (100 + MIN_GAS_PRICE_BUMP) / 100;
-                let min_tip = min_fees.max_priority_fee_per_gas * (100 + MIN_GAS_PRICE_BUMP) / 100;
-
-                (
-                    min_fee.max(fee_estimate.max_fee_per_gas),
-                    min_tip.max(fee_estimate.max_priority_fee_per_gas),
-                )
-            } else {
-                (fee_estimate.max_fee_per_gas, fee_estimate.max_priority_fee_per_gas)
-            };
-
-            // Estimated, not 21000: Arbitrum chains charge the L1 data fee as extra gas,
-            // so a plain transfer there needs more than the intrinsic 21000.
-            let gas_limit = self
-                .provider
-                .estimate_gas(TransactionRequest::default().from(self.address()).to(self.address()))
-                .await
-                .map_err(|e| (e.into(), B256::ZERO))?;
-
-            let tx = TypedTransaction::Eip1559(TxEip1559 {
-                chain_id: self.chain_id,
-                nonce,
-                to: self.address().into(),
-                gas_limit,
-                max_priority_fee_per_gas: max_tip,
-                max_fee_per_gas: max_fee,
-                ..Default::default()
-            });
-
-            let tx = self.sign_transaction(tx).await.map_err(|e| (e, B256::ZERO))?;
-
-            let tx_hash = *tx.tx_hash();
-            debug!(%tx_hash, "Sending nonce gap closing transaction");
-            self.send_transaction(&tx).await.map_err(|e| (e, tx_hash))?;
-            // Give transaction 10 blocks to be mined.
-            if self.monitor.watch_transaction(tx_hash, self.block_time * 10).await.is_none() {
-                return Err((SignerError::TxTimeout, tx_hash));
-            }
-
-            Ok::<_, (SignerError, B256)>(())
-        };
-
-        loop {
-            debug!("Attempting to close nonce gap");
-
-            let Err((err, tx_hash)) = try_close().await else { break };
-            error!(%tx_hash, %err, "Failed to close nonce gap");
-
-            if let Ok(latest_nonce) = self.provider.get_transaction_count(self.address()).await
-                && latest_nonce > nonce
-            {
-                warn!("nonce gap was closed by a different transaction");
-                break;
-            }
-
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        // Fees last sent at each nonce, which a filler there must outbid. Seeded with the fees of
+        // the transaction the gap belongs to, since that one may still sit in the pool.
+        let mut last_sent: BTreeMap<u64, Eip1559Estimation> = BTreeMap::new();
+        if let Some(min_fees) = min_fees {
+            last_sent.insert(nonce, min_fees);
         }
 
-        debug!("Closed nonce gap");
-        self.metrics.closed_nonce_gaps.increment(1);
+        for attempt in 1..=GAP_CLOSE_ROUNDS {
+            match self.provider.get_transaction_count(self.address()).await {
+                Ok(chain_nonce) if chain_nonce > nonce => {
+                    info!(signer = %self.address(), chain_id = %self.chain_id, %nonce, %chain_nonce, "nonce gap closed");
+                    self.metrics.closed_nonce_gaps.increment(1);
+                    return;
+                }
+                Ok(chain_nonce) => {
+                    if let Err(err) =
+                        self.send_gap_fillers(chain_nonce, nonce, &mut last_sent).await
+                    {
+                        self.metrics.nonce_gap_errors.increment(1);
+                        error!(signer = %self.address(), chain_id = %self.chain_id, %nonce, %err, attempt, "failed to send nonce gap fillers");
+                    }
+                }
+                Err(err) => {
+                    self.metrics.nonce_gap_errors.increment(1);
+                    error!(signer = %self.address(), chain_id = %self.chain_id, %nonce, %err, attempt, "failed to read the chain nonce while closing a gap");
+                }
+            }
+
+            if self.wait_for_chain_nonce_past(nonce).await {
+                info!(signer = %self.address(), chain_id = %self.chain_id, %nonce, attempt, "nonce gap closed");
+                self.metrics.closed_nonce_gaps.increment(1);
+                return;
+            }
+
+            self.metrics.nonce_gap_errors.increment(1);
+            error!(signer = %self.address(), chain_id = %self.chain_id, %nonce, attempt, "nonce gap still open");
+        }
+
+        self.metrics.unclosed_nonce_gaps.increment(1);
+        error!(signer = %self.address(), chain_id = %self.chain_id, %nonce, rounds = GAP_CLOSE_ROUNDS, "gave up closing a nonce gap, the signer stays stuck until it is filled");
+    }
+
+    /// Sends one empty transaction at every nonce from `chain_nonce` to `nonce` that is not held
+    /// by another of this relay's pending transactions.
+    async fn send_gap_fillers(
+        &self,
+        chain_nonce: u64,
+        nonce: u64,
+        last_sent: &mut BTreeMap<u64, Eip1559Estimation>,
+    ) -> Result<(), SignerError> {
+        let estimate = self.estimate_eip1559_fees().await?;
+        // Estimated, not 21000: Arbitrum chains charge the L1 data fee as extra gas,
+        // so a plain transfer there needs more than the intrinsic 21000.
+        let gas_limit = self
+            .provider
+            .estimate_gas(TransactionRequest::default().from(self.address()).to(self.address()))
+            .await?;
+
+        // why: a pending transaction of ours has a watcher that resends it, and a filler would
+        // turn an intent that can still land into a failure. A failed read skips nothing: an
+        // unbumped filler cannot replace a pooled transaction, only fill an empty nonce.
+        let own: BTreeSet<u64> = match self
+            .storage
+            .read_pending_transactions(self.address(), self.chain_id)
+            .await
+        {
+            Ok(pending) => pending.iter().map(|tx| tx.nonce()).filter(|n| *n != nonce).collect(),
+            Err(err) => {
+                warn!(signer = %self.address(), chain_id = %self.chain_id, %err, "failed to read pending transactions while closing a gap");
+                BTreeSet::new()
+            }
+        };
+
+        let lower = (chain_nonce..nonce).filter(|n| !own.contains(n)).take(MAX_GAP_FILLERS);
+        for filler_nonce in lower.chain(std::iter::once(nonce)) {
+            let fees = gap_filler_fees(estimate, last_sent.get(&filler_nonce).copied());
+            if self.send_gap_filler(filler_nonce, fees, gas_limit).await? {
+                last_sent.insert(filler_nonce, fees);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Signs and sends one empty transaction at `nonce`. `false` when the node refused it because
+    /// the nonce is already taken, in the pool or on chain, which leaves nothing to fill there.
+    async fn send_gap_filler(
+        &self,
+        nonce: u64,
+        fees: Eip1559Estimation,
+        gas_limit: u64,
+    ) -> Result<bool, SignerError> {
+        let tx = TypedTransaction::Eip1559(TxEip1559 {
+            chain_id: self.chain_id,
+            nonce,
+            to: self.address().into(),
+            gas_limit,
+            max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+            max_fee_per_gas: fees.max_fee_per_gas,
+            ..Default::default()
+        });
+        let tx = self.sign_transaction(tx).await?;
+        let tx_hash = *tx.tx_hash();
+
+        match self.provider.send_raw_transaction(&tx.encoded_2718()).await {
+            Ok(_) => {
+                info!(signer = %self.address(), chain_id = %self.chain_id, %nonce, %tx_hash, max_fee_per_gas = fees.max_fee_per_gas, "sent nonce gap filler");
+                Ok(true)
+            }
+            Err(err) if err.is_already_known() => {
+                info!(signer = %self.address(), chain_id = %self.chain_id, %nonce, %tx_hash, "nonce gap filler already pooled");
+                Ok(true)
+            }
+            Err(err) if err.is_replacement_underpriced() || err.is_nonce_too_low() => {
+                info!(signer = %self.address(), chain_id = %self.chain_id, %nonce, %tx_hash, %err, "nonce already taken, no filler needed");
+                Ok(false)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Polls the chain nonce for about 10 blocks. `true` once it has moved past `nonce`.
+    async fn wait_for_chain_nonce_past(&self, nonce: u64) -> bool {
+        let poll = self.block_time.max(Duration::from_millis(500));
+        let deadline = Instant::now() + (self.block_time * 10).max(Duration::from_secs(5));
+        while Instant::now() < deadline {
+            tokio::time::sleep(poll).await;
+            if let Ok(chain_nonce) = self.provider.get_transaction_count(self.address()).await
+                && chain_nonce > nonce
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reports the signer as stalled while its chain nonce has not moved for
+    /// [`TransactionServiceConfig::signer_stall_threshold`] with transactions in flight, through
+    /// the `signer.stalled` gauge and the relay's `health`.
+    async fn watch_for_stall(&self) {
+        let threshold = self.config.signer_stall_threshold;
+        let interval = (threshold / 6).clamp(Duration::from_millis(200), Duration::from_secs(30));
+        let mut tracker = StallTracker::default();
+
+        loop {
+            tokio::time::sleep(interval).await;
+            let chain_nonce = match self.provider.get_transaction_count(self.address()).await {
+                Ok(nonce) => nonce,
+                Err(err) => {
+                    debug!(signer = %self.address(), chain_id = %self.chain_id, %err, "failed to read the nonce for the stall check");
+                    continue;
+                }
+            };
+            let local_nonce = *self.nonce.lock().await;
+            let stuck_for = tracker.observe(chain_nonce, local_nonce > chain_nonce, Instant::now());
+            let stalled = stuck_for >= threshold;
+
+            if stalled {
+                error!(signer = %self.address(), chain_id = %self.chain_id, %chain_nonce, %local_nonce, stuck_secs = stuck_for.as_secs(), "signer stalled: its nonce has not moved with transactions in flight");
+            }
+            if self.stalled_signers.set(self.address(), stalled) && !stalled {
+                info!(signer = %self.address(), chain_id = %self.chain_id, %chain_nonce, "signer moving again");
+            }
+            self.metrics.stalled.set(if stalled { 1.0 } else { 0.0 });
+        }
     }
 
     /// Fetches the current signer balance and checks if the signer should be paused/unpaused.
@@ -1131,6 +1244,10 @@ impl Signer {
                 this.sync_nonce().await;
             }
         });
+
+        // A never ending task that reports the signer while its nonce stops moving.
+        let this = self.clone();
+        maintenance.spawn(async move { this.watch_for_stall().await });
 
         // create a never ending task that checks signer balance.
         let this = self.clone();
@@ -1472,6 +1589,76 @@ impl Future for SignerTask {
     }
 }
 
+/// Signers whose nonce has stopped moving with work in flight, read by the relay's `health`.
+#[derive(Debug, Clone, Default)]
+pub struct StalledSigners(Arc<std::sync::Mutex<BTreeSet<Address>>>);
+
+impl StalledSigners {
+    /// Marks `signer` as stalled or not. Returns whether that changed anything.
+    pub fn set(&self, signer: Address, stalled: bool) -> bool {
+        let mut set = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if stalled { set.insert(signer) } else { set.remove(&signer) }
+    }
+
+    /// The signers stalled right now.
+    pub fn list(&self) -> Vec<Address> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().copied().collect()
+    }
+}
+
+/// How long a signer's chain nonce has stayed put while it had transactions in flight.
+#[derive(Debug, Default)]
+struct StallTracker {
+    /// The chain nonce last seen, and since when it has been stuck there with work in flight.
+    stuck: Option<(u64, Instant)>,
+}
+
+impl StallTracker {
+    /// Records one reading and returns how long the signer has been stuck. An idle signer, or one
+    /// whose nonce moved, starts over at zero.
+    fn observe(&mut self, chain_nonce: u64, in_flight: bool, now: Instant) -> Duration {
+        match self.stuck {
+            Some((nonce, since)) if in_flight && nonce == chain_nonce => now - since,
+            _ => {
+                self.stuck = in_flight.then_some((chain_nonce, now));
+                Duration::ZERO
+            }
+        }
+    }
+}
+
+/// Rounds of filling a nonce gap before giving up, each about 10 blocks long.
+const GAP_CLOSE_ROUNDS: u32 = 10;
+
+/// Most lower nonces filled in one round. A signer holds at most
+/// `max_transactions_per_signer` in flight, so a wider gap means a stale node answer.
+const MAX_GAP_FILLERS: usize = 64;
+
+/// A filler's fee never goes above this multiple of the current estimate, so a long series of
+/// bumps cannot run away. Past it the filler goes out at the plain estimate, which fills an empty
+/// nonce and is refused where something is already pooled.
+const GAP_FEE_CEILING: u128 = 4;
+
+/// Fees for a gap filler: the current estimate, or a replacement bump over what was last sent at
+/// that nonce when that is higher and under [`GAP_FEE_CEILING`] times the estimate.
+fn gap_filler_fees(
+    estimate: Eip1559Estimation,
+    last_sent: Option<Eip1559Estimation>,
+) -> Eip1559Estimation {
+    let Some(last) = last_sent else { return estimate };
+    let bump = |fee: u128| fee * (100 + MIN_GAS_PRICE_BUMP) / 100;
+
+    let max_fee_per_gas = bump(last.max_fee_per_gas).max(estimate.max_fee_per_gas);
+    if max_fee_per_gas > estimate.max_fee_per_gas.saturating_mul(GAP_FEE_CEILING) {
+        return estimate;
+    }
+    let max_priority_fee_per_gas = bump(last.max_priority_fee_per_gas)
+        .max(estimate.max_priority_fee_per_gas)
+        .min(max_fee_per_gas);
+
+    Eip1559Estimation { max_fee_per_gas, max_priority_fee_per_gas }
+}
+
 /// Value recorded in `blocks_until_inclusion` for a transaction sent at `submitted_at` and
 /// included in a block stamped `included_at` (unix seconds), estimated from the block time.
 fn blocks_until_inclusion(
@@ -1503,5 +1690,78 @@ mod tests {
         assert_eq!(blocks_until_inclusion(10, 14, two_secs), Some(0));
         assert_eq!(blocks_until_inclusion(10, 16, two_secs), Some(1));
         assert_eq!(blocks_until_inclusion(10, 12, Duration::ZERO), None);
+    }
+
+    const fn fees(max_fee_per_gas: u128, max_priority_fee_per_gas: u128) -> Eip1559Estimation {
+        Eip1559Estimation { max_fee_per_gas, max_priority_fee_per_gas }
+    }
+
+    #[test]
+    fn a_resent_gap_filler_outbids_its_own_last_attempt() {
+        // ENG-414: the retry took a fresh estimate below its own pooled attempt and was refused
+        // as underpriced on every round.
+        let estimate = fees(11_000_000, 1_000_000);
+        let last = fees(11_005_492, 1_000_000);
+
+        let next = gap_filler_fees(estimate, Some(last));
+        assert!(next.max_fee_per_gas >= last.max_fee_per_gas * 110 / 100);
+        assert!(next.max_priority_fee_per_gas >= last.max_priority_fee_per_gas * 110 / 100);
+
+        // Each round bumps over the one before.
+        let after = gap_filler_fees(estimate, Some(next));
+        assert!(after.max_fee_per_gas > next.max_fee_per_gas);
+    }
+
+    #[test]
+    fn a_gap_filler_follows_a_higher_estimate() {
+        let estimate = fees(30_000_000, 2_000_000);
+        assert_eq!(gap_filler_fees(estimate, None), estimate);
+        assert_eq!(gap_filler_fees(estimate, Some(fees(10_000_000, 1_000_000))), estimate);
+    }
+
+    #[test]
+    fn gap_filler_bumps_stop_at_the_ceiling() {
+        let estimate = fees(10_000_000, 1_000_000);
+        let mut last = None;
+        for _ in 0..GAP_CLOSE_ROUNDS * 3 {
+            let next = gap_filler_fees(estimate, last);
+            assert!(next.max_fee_per_gas <= estimate.max_fee_per_gas * GAP_FEE_CEILING);
+            assert!(next.max_priority_fee_per_gas <= next.max_fee_per_gas);
+            last = Some(next);
+        }
+        // Past the ceiling the plain estimate goes out, which only fills an empty nonce.
+        assert_eq!(gap_filler_fees(estimate, Some(fees(39_000_000, 1_000_000))), estimate);
+    }
+
+    #[test]
+    fn a_signer_stalls_only_with_work_in_flight_and_a_still_nonce() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut tracker = StallTracker::default();
+
+        assert_eq!(tracker.observe(18, true, at(0)), Duration::ZERO);
+        assert_eq!(tracker.observe(18, true, at(60)), Duration::from_secs(60));
+        assert_eq!(tracker.observe(18, true, at(200)), Duration::from_secs(200));
+
+        // The nonce moved: start over.
+        assert_eq!(tracker.observe(19, true, at(210)), Duration::ZERO);
+        assert_eq!(tracker.observe(19, true, at(220)), Duration::from_secs(10));
+
+        // Nothing in flight: an idle signer is never stalled.
+        assert_eq!(tracker.observe(19, false, at(400)), Duration::ZERO);
+        assert_eq!(tracker.observe(19, false, at(800)), Duration::ZERO);
+        assert_eq!(tracker.observe(19, true, at(810)), Duration::ZERO);
+    }
+
+    #[test]
+    fn stalled_signers_report_changes() {
+        let stalled = StalledSigners::default();
+        let signer = Address::repeat_byte(1);
+
+        assert!(stalled.set(signer, true));
+        assert!(!stalled.set(signer, true));
+        assert_eq!(stalled.list(), vec![signer]);
+        assert!(stalled.set(signer, false));
+        assert!(stalled.list().is_empty());
     }
 }

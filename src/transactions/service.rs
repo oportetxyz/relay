@@ -1,5 +1,5 @@
 use super::{
-    Signer, SignerEvent, SignerId, SignerTask, TransactionMonitoringHandle, TxId,
+    Signer, SignerEvent, SignerId, SignerTask, StalledSigners, TransactionMonitoringHandle, TxId,
     metrics::TransactionServiceMetrics,
     transaction::{RelayTransaction, TransactionStatus},
 };
@@ -56,9 +56,15 @@ pub enum TransactionServiceError {
 pub struct TransactionServiceHandle {
     storage: RelayStorage,
     command_tx: mpsc::UnboundedSender<TransactionServiceMessage>,
+    stalled_signers: StalledSigners,
 }
 
 impl TransactionServiceHandle {
+    /// Signers of this chain whose nonce has stopped moving with transactions in flight.
+    pub fn stalled_signers(&self) -> Vec<Address> {
+        self.stalled_signers.list()
+    }
+
     /// Writes transaction to queue and sends it to transaction service.
     pub async fn send_transaction(
         &self,
@@ -153,6 +159,8 @@ pub struct TransactionService {
     tasks: JoinSet<Result<(), StorageError>>,
     /// Handle to the asset info service.
     asset_info: AssetInfoServiceHandle,
+    /// Stalled signers, shared by every signer and the handle.
+    stalled_signers: StalledSigners,
 }
 
 impl TransactionService {
@@ -201,6 +209,7 @@ impl TransactionService {
             tasks: JoinSet::new(),
             storage: storage.clone(),
             asset_info,
+            stalled_signers: StalledSigners::default(),
         };
 
         // create all the signers
@@ -215,7 +224,11 @@ impl TransactionService {
             this.push_to_queue(tx);
         }
 
-        let handle = TransactionServiceHandle { command_tx, storage };
+        let handle = TransactionServiceHandle {
+            command_tx,
+            storage,
+            stalled_signers: this.stalled_signers.clone(),
+        };
 
         Ok((this, handle))
     }
@@ -245,6 +258,7 @@ impl TransactionService {
             funder,
             fees,
             self.asset_info.clone(),
+            self.stalled_signers.clone(),
         )
         .await?;
         let (task, loaded_transactions) = signer.into_future().await?;

@@ -4,8 +4,9 @@ use crate::e2e::{
     eoa::MockAccount,
 };
 use alloy::{
-    consensus::Transaction,
+    consensus::{SignableTransaction, Transaction, TxEip1559, TxEnvelope},
     eips::Encodable2718,
+    network::TxSignerSync,
     primitives::{B256, U256},
     providers::{Provider, ext::AnvilApi},
     signers::local::{
@@ -22,6 +23,7 @@ use futures_util::{
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use relay::{
     config::{FeeConfig, TransactionServiceConfig},
+    rpc::RelayApiClient,
     signers::DynSigner,
     storage::StorageApi,
     transactions::{MIN_SIGNER_GAS, RelayTransactionKind, TransactionService, TransactionStatus},
@@ -848,5 +850,128 @@ async fn a_lost_broadcast_keeps_its_hold() -> eyre::Result<()> {
 
     let held = env.relay_handle.storage.held_sponsorship_wei("subject", env.chain_id()).await?;
     assert_eq!(held, amount);
+    Ok(())
+}
+
+/// A nonce below the relay's lost from the pool (ENG-414: another holder of the key took it and
+/// its transaction never landed) must not stall the signer. The relay's own transaction one
+/// nonce above it times out, and closing that gap has to fill the lower nonce too, or it spins
+/// on the upper one for as long as the lower one stays empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn lost_lower_nonce_does_not_stall_the_signer() -> eyre::Result<()> {
+    let env = Environment::setup_with_config(EnvironmentConfig {
+        block_time: Some(1.0),
+        transaction_service_config: TransactionServiceConfig {
+            transaction_timeout: Duration::from_secs(5),
+            // Keep the periodic check out of the way so only the send path resyncs.
+            nonce_check_interval: Duration::from_secs(3600),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let tx_service_handle =
+        env.relay_handle.chains.get(env.chain_id()).unwrap().transactions().clone();
+    let signer = PrivateKeySigner::from_bytes(&FIRST_RELAY_SIGNER)?;
+    let account = MockAccount::new(&env).await?;
+    let follow_up = MockAccount::new(&env).await?;
+
+    env.disable_mining().await;
+    let lost_nonce = env.provider().get_transaction_count(signer.address()).await?;
+
+    // Another holder of the key sends at the relay's next nonce, priced so the relay cannot
+    // replace it: the relay resyncs and sends one nonce higher.
+    let fees = env.provider().estimate_eip1559_fees().await?;
+    let mut foreign = TxEip1559 {
+        chain_id: env.chain_id(),
+        nonce: lost_nonce,
+        to: signer.address().into(),
+        gas_limit: 21_000,
+        max_fee_per_gas: fees.max_fee_per_gas * 10,
+        max_priority_fee_per_gas: fees.max_fee_per_gas * 10,
+        ..Default::default()
+    };
+    let signature = signer.sign_transaction_sync(&mut foreign)?;
+    let foreign: TxEnvelope = foreign.into_signed(signature).into();
+    let _pooled = env.provider().send_raw_transaction(&foreign.encoded_2718()).await?;
+
+    let tx = account.prepare_tx(&env).await;
+    let mut events = tx_service_handle.send_transaction(tx).await?;
+    let relay_hash = wait_for_tx_hash(&mut events).await;
+    let relay_tx = env.provider().get_transaction_by_hash(relay_hash).await?.unwrap();
+    assert_eq!(relay_tx.inner.nonce(), lost_nonce + 1);
+
+    // The foreign transaction never lands, so the relay's sits behind an empty nonce.
+    env.drop_transaction(*foreign.tx_hash()).await;
+    env.enable_mining().await;
+
+    let status = tokio::time::timeout(Duration::from_secs(120), wait_for_tx(events))
+        .await
+        .expect("the signer stayed stuck behind the lost nonce");
+    assert!(status.is_final());
+    assert!(env.provider().get_transaction_count(signer.address()).await? > lost_nonce + 1);
+
+    // The signer sends again.
+    let next = follow_up.prepare_tx(&env).await;
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        assert_confirmed(tx_service_handle.send_transaction(next).await?),
+    )
+    .await
+    .expect("the next transaction did not land");
+
+    Ok(())
+}
+
+/// A signer whose nonce stops moving while it has a transaction in flight fails `health` until
+/// it moves again (ENG-414: the health check answered "rpc ok" through a 76 minute stall).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_signer_fails_health() -> eyre::Result<()> {
+    let env = Environment::setup_with_config(EnvironmentConfig {
+        transaction_service_config: TransactionServiceConfig {
+            signer_stall_threshold: Duration::from_secs(2),
+            transaction_timeout: Duration::from_secs(600),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let tx_service_handle =
+        env.relay_handle.chains.get(env.chain_id()).unwrap().transactions().clone();
+    let account = MockAccount::new(&env).await?;
+    assert!(env.relay_endpoint.health().await.is_ok());
+
+    // No blocks: the transaction stays in flight and the nonce stays put.
+    env.disable_mining().await;
+    let tx = account.prepare_tx(&env).await;
+    let mut events = tx_service_handle.send_transaction(tx).await?;
+    wait_for_tx_hash(&mut events).await;
+
+    let failing = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Err(err) = env.relay_endpoint.health().await {
+                return err;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("health stayed ok with a stalled signer");
+    assert!(failing.to_string().contains("stalled signers"), "{failing}");
+
+    env.enable_mining().await;
+    env.mine_block().await;
+    assert_confirmed(events).await;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while env.relay_endpoint.health().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("health stayed failing after the signer moved again");
+
     Ok(())
 }
