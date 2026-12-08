@@ -17,7 +17,7 @@ use alloy::{
 use dashmap::DashMap;
 use futures::future::join_all;
 use std::sync::Arc;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// ERC20 balance storage slot tracker for a chain.
 #[derive(Debug, Clone)]
@@ -55,7 +55,7 @@ impl Erc20Slots {
     ///    - Standard or Solady → compute slot
     ///    - Unknown → check account_slots cache or use StorageSlotFinder (and cache it).
     /// 2. If layout not cached:
-    ///    - Attempt to discover layout via opcode trace
+    ///    - Attempt to discover layout via opcode trace (Unknown when the RPC refuses the trace)
     ///    - Go to 1.
     pub async fn compute_balance_slot<P: Provider + DebugApi>(
         &self,
@@ -189,9 +189,22 @@ impl BalanceLayout {
 
         debug!(token = %token_address, slot = %actual_slot, "Tracing to find layout pattern");
 
-        if let GethTrace::Default(frame) =
-            provider.debug_trace_call(tx.clone(), BlockId::latest(), trace_options).await?
-        {
+        // Some RPCs refuse the default struct-logger trace (Rise accepts only named tracers on
+        // some backends). StorageSlotFinder per account still finds the slot, so a refused trace
+        // costs speed, not the quote.
+        let trace = match provider.debug_trace_call(tx, BlockId::latest(), trace_options).await {
+            Ok(trace) => trace,
+            Err(err) => {
+                warn!(
+                    token = %token_address,
+                    %err,
+                    "Layout trace refused, finding balance slots per account"
+                );
+                return Ok(Self::Unknown);
+            }
+        };
+
+        if let GethTrace::Default(frame) = trace {
             let struct_logs = frame.struct_logs;
 
             for (i, log) in struct_logs.iter().enumerate() {
@@ -396,6 +409,53 @@ mod tests {
                 "{}: State override balance should match",
                 name
             );
+        }
+    }
+
+    /// ENG-417: some of Rise's RPC backends refuse the default struct-logger trace (`missing
+    /// field tracer`), about half of the calls on 2026-12-08. Layout discovery must fall back to
+    /// StorageSlotFinder instead of failing, or every Rise quote with a balance override errors
+    /// out. Several fresh trackers make sure at least one discovery meets a refusing backend.
+    #[tokio::test]
+    #[ignore = "reads Rise mainnet over its public RPC"]
+    async fn rise_assets_resolve_balance_slots_without_the_default_tracer() {
+        let config = crate::config::RelayConfig::load_from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/deploy/railway/relay.yaml"
+        ))
+        .expect("deploy config parses");
+        let rise = config
+            .chains
+            .get(&alloy_chains::Chain::from_id(4153))
+            .expect("Rise mainnet is configured");
+        let provider = ProviderBuilder::new().connect(rise.endpoint.as_str()).await.unwrap();
+
+        // A real holder of Rise USDC.e (the RiseX CollateralManager) and a fresh account.
+        let accounts = [address!("2C03C7d7e2974C6599b6B108879109281ef3F818"), Address::random()];
+
+        for _ in 0..8 {
+            let tracker = Erc20Slots::new(&provider, &rise.assets).await.expect("tracker starts");
+            let tokens = rise.assets.iter().map(|(_, desc)| desc.address).filter(|a| !a.is_zero());
+            for token in tokens {
+                assert!(tracker.has_token(token), "{token}: layout discovery did not finish");
+                for account in accounts {
+                    let slot = tracker
+                        .compute_balance_slot(&provider, token, account)
+                        .await
+                        .unwrap_or_else(|err| panic!("{token}: slot lookup failed: {err}"))
+                        .unwrap_or_else(|| panic!("{token}: no slot for {account}"));
+                    let expected = StorageSlotFinder::balance_of(&provider, token, account)
+                        .with_request(TransactionRequest::default().gas_limit(100_000))
+                        .find_slot()
+                        .await
+                        .expect("StorageSlotFinder works on Rise")
+                        .expect("StorageSlotFinder finds the slot");
+                    assert_eq!(
+                        slot, expected,
+                        "{token}: slot for {account} differs from the finder"
+                    );
+                }
+            }
         }
     }
 }
