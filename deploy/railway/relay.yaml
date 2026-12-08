@@ -23,7 +23,12 @@ server:
 
 fee_recipient: "0x3824525F5913F1908ce62ea5532C9757Bf3E25A7"
 orchestrator: "0x6A9Aa49c955BF766b44979A9e375Bd83e2a8f485"
-delegation_proxy: "0x9cEC2E86E7Cb43cB56350d8f928DFC194727E096"
+# Account 0.5.11 (proxy 0xd3F2, implementation 0xB33d), the one with policy hooks.
+# The old proxy stays listed as legacy: without it every account still on 0.5.10
+# is refused with "invalid delegation". The way back is the two values swapped,
+# never a plain revert, which would refuse every account that already upgraded.
+delegation_proxy: "0xd3F2f81a5694541E84C7462cA0CAF6856d221D3A"
+legacy_delegation_proxies: ["0x9cEC2E86E7Cb43cB56350d8f928DFC194727E096"]
 simulator: "0x3006de101E96e85272d5B5Ad07A9738fa7678008"
 funder: "0x83AE602E15C01D7197810539e7E1A5E5Dd029eb1"
 escrow: "0xCd075ceb5Cd463a9233a8085fc915767139F655c"
