@@ -140,6 +140,10 @@ pub enum RelayError {
         /// List of unhealthy chain IDs.
         unhealthy_chains: Vec<ChainId>,
     },
+    /// A signer's nonce has stopped moving with transactions in flight. Which one is in the
+    /// logs and the `signer_stalled` metric, not in this public answer.
+    #[error("service is unhealthy: signer stalled")]
+    StalledSigner,
     /// An internal error occurred.
     #[error(transparent)]
     InternalError(#[from] eyre::Error),
@@ -222,6 +226,7 @@ impl From<RelayError> for jsonrpsee::types::error::ErrorObject<'static> {
             | RelayError::ContractError(_)
             | RelayError::Unhealthy
             | RelayError::UnhealthyReport { .. }
+            | RelayError::StalledSigner
             | RelayError::InternalError(_)
             | RelayError::Settlement(_) => internal_rpc(err.to_string()),
         }

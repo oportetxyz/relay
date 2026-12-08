@@ -73,6 +73,12 @@ impl CallKey {
     }
 }
 
+/// Most accounts a client may override per token in one `wallet_prepareCalls`. Each account costs
+/// the relay a storage slot lookup (an `eth_createAccessList` and a check call when the token's
+/// layout is unknown) and a cache entry, so the request size bounds that work. No client sends
+/// balance overrides today; ten leaves room for a sender, a payer and a few recipients.
+pub const MAX_BALANCE_OVERRIDE_ACCOUNTS: usize = 10;
+
 /// A set of balance overrides.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -194,6 +200,24 @@ impl BalanceOverride {
         let current_balance = self.balances.entry(account).or_default();
         *current_balance = current_balance.saturating_add(balance);
         self
+    }
+}
+
+impl BalanceOverrides {
+    /// Rejects a request that overrides more than [`MAX_BALANCE_OVERRIDE_ACCOUNTS`] accounts for
+    /// one token.
+    pub fn check_account_limit(&self) -> Result<(), IntentError> {
+        for (token, balance_override) in &self.balances {
+            let accounts = balance_override.balances.len();
+            if accounts > MAX_BALANCE_OVERRIDE_ACCOUNTS {
+                return Err(IntentError::TooManyBalanceOverrideAccounts {
+                    token: *token,
+                    accounts,
+                    max: MAX_BALANCE_OVERRIDE_ACCOUNTS,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -818,6 +842,40 @@ pub struct ExecutePreCallsResponse {
 
 #[cfg(test)]
 mod tests {
+    mod balance_override_limit {
+        use super::super::*;
+
+        fn overrides(accounts_per_token: &[usize]) -> BalanceOverrides {
+            let tokens = accounts_per_token.iter().enumerate().map(|(t, &count)| {
+                let balances = (0..count)
+                    .map(|a| (format!("{:#042x}", (t << 16) + a + 1), serde_json::json!("0x1")))
+                    .collect::<serde_json::Map<_, _>>();
+                (
+                    format!("{:#042x}", 0xe000 + t),
+                    serde_json::json!({ "kind": "erc20", "balances": balances }),
+                )
+            });
+            serde_json::from_value(serde_json::Value::Object(tokens.collect())).unwrap()
+        }
+
+        #[test]
+        fn ten_accounts_per_token_are_accepted() {
+            assert!(overrides(&[MAX_BALANCE_OVERRIDE_ACCOUNTS, 1]).check_account_limit().is_ok());
+            assert!(BalanceOverrides::default().check_account_limit().is_ok());
+        }
+
+        #[test]
+        fn more_accounts_for_one_token_are_refused() {
+            let err = overrides(&[2, MAX_BALANCE_OVERRIDE_ACCOUNTS + 1])
+                .check_account_limit()
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                IntentError::TooManyBalanceOverrideAccounts { accounts: 11, max: 10, .. }
+            ));
+        }
+    }
+
     use crate::types::{
         AssetDeficit, AssetDeficits, AssetDiff, AssetDiffs, AssetMetadata, AssetPrice,
         CallPermission, DiffDirection, Intent, IntentV05,

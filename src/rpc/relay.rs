@@ -1465,6 +1465,8 @@ impl Relay {
     ) -> RpcResult<PrepareCallsResponse> {
         // Checks calls and precall calls in the request
         request.check_calls(self.contracts().delegation_implementation())?;
+        // Bounds the slot lookups a client's balance overrides can ask for.
+        request.balance_overrides.check_account_limit().map_err(RelayError::from)?;
 
         let provider = self.provider(request.chain_id)?;
 
@@ -2934,6 +2936,13 @@ impl RelayApiServer for Relay {
         .await
         .is_ok();
         let quote_signer = self.inner.quote_signer.address();
+
+        // why: a signer stuck behind a lost nonce answered "rpc ok" for 76 minutes (ENG-414).
+        // Only here, not in `ready`: a deploy must still go live, since a restart is one way out.
+        // The signer's own stall check logs which one, once per reading, not once per probe.
+        if self.chains().any(|chain| !chain.transactions().stalled_signers().is_empty()) {
+            return Err(RelayError::StalledSigner.into());
+        }
 
         if chains_ok && self.check_db_health().await {
             Ok(Health {
