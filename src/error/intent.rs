@@ -53,6 +53,16 @@ pub enum IntentError {
     /// Fee signature is required when a payer is specified.
     #[error("fee signature is required when a payer is specified")]
     MissingFeeSignature,
+    /// The request overrides balances for too many accounts of one token.
+    #[error("balance overrides for {token} name {accounts} accounts, at most {max} are allowed")]
+    TooManyBalanceOverrideAccounts {
+        /// The token with too many accounts.
+        token: Address,
+        /// The number of accounts requested.
+        accounts: usize,
+        /// The limit.
+        max: usize,
+    },
 }
 
 impl IntentError {
@@ -73,7 +83,8 @@ impl From<IntentError> for jsonrpsee::types::error::ErrorObject<'static> {
             | IntentError::UnallowedPreCall
             | IntentError::InvalidPreCallRecovery { .. }
             | IntentError::InvalidIntentDigest { .. }
-            | IntentError::MissingFeeSignature => invalid_params(err.to_string()),
+            | IntentError::MissingFeeSignature
+            | IntentError::TooManyBalanceOverrideAccounts { .. } => invalid_params(err.to_string()),
             IntentError::Merkle(_) => internal_rpc(err.to_string()),
             IntentError::IntentRevert(err) => err.into(),
         }
