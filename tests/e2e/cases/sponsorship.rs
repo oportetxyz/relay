@@ -1308,6 +1308,15 @@ async fn a_sponsored_session_key_spends_its_whole_limit() -> eyre::Result<()> {
     let intent = &response.context.quote().expect("a quote").ty().quotes[0].intent;
     assert!(intent.total_payment_max_amount().is_zero());
     assert!(intent.pre_payment_amount().is_zero(), "nothing in the quote can be charged");
+    // No fee was simulated, so none is taken off what the account is shown to send.
+    let shown = response.capabilities.asset_diff.asset_diffs[&env.chain_id()]
+        .0
+        .iter()
+        .filter(|(account, _)| *account == env.eoa.address())
+        .flat_map(|(_, diffs)| diffs)
+        .find(|diff| diff.address == Some(env.fee_token) && diff.direction.is_outgoing())
+        .map(|diff| diff.value);
+    assert_eq!(shown, Some(SESSION_LIMIT));
     land_prepared(&env, &session, response, Outcome::Succeeds).await?;
 
     assert_eq!(fee_token_balance(&env, to).await?, SESSION_LIMIT);
@@ -1338,7 +1347,7 @@ async fn a_sponsored_quote_that_fits_with_the_fee_is_built_as_before() -> eyre::
     let response = prepare_fee_token_transfer(&env, &session, Address::random(), amount).await?;
     let intent = &response.context.quote().expect("a quote").ty().quotes[0].intent;
     assert!(intent.total_payment_max_amount().is_zero());
-    assert!(!intent.pre_payment_amount().is_zero(), "simulated with no fee");
+    assert!(!intent.pre_payment_amount().is_zero(), "the fee it would have charged is computed");
     land_prepared(&env, &session, response, Outcome::Succeeds).await?;
     Ok(())
 }

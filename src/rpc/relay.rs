@@ -651,6 +651,11 @@ impl Relay {
         // why: a sponsored intent goes on chain with no payment, so `pay` and any policy hook
         // on it never run. A revert the simulated fee alone causes (a key's spend limit, a
         // policy that pins no fee receiver) must not refuse it.
+        //
+        // shortcut: the second run keeps the balance override of `balance + 1`, and no fee
+        // takes that unit. Calls that need exactly one unit more than the balance pass here
+        // and are refused by the signer's check at send. Drop the unit from the override if
+        // that late refusal ever matters.
         let reverted = matches!(
             &simulated,
             Err(RelayError::Intent(err)) if matches!(**err, IntentError::IntentRevert(_))
