@@ -1,8 +1,9 @@
 //! The sponsorship ledger records what the relay paid, whatever the transaction did on chain.
 
 use crate::e2e::{
-    AuthKind, await_calls_status,
+    AuthKind, ExpectedOutcome, TxContext, await_calls_status,
     cases::upgrade_account_eagerly,
+    common_calls as calls,
     environment::{Environment, mint_erc20s},
     send_prepared_calls,
 };
@@ -1209,5 +1210,173 @@ async fn without_the_policy_an_agent_holds_on_the_users_quota() -> eyre::Result<
     let (agent, user) = agent_and_user_holds(false).await?;
     assert_eq!(agent, U256::ZERO);
     assert!(!user.is_zero());
+    Ok(())
+}
+
+/// A session key that may call the fee token and spend `limit` of it a day, or none at all with
+/// no limit, on a relay running `sponsorship`. The fee token is the limited token, so a fee
+/// charged to the key counts against the same limit as its calls.
+async fn fee_token_session(
+    env: &mut Environment,
+    sponsorship: SponsorshipConfig,
+    limit: Option<U256>,
+) -> eyre::Result<KeyWith712Signer> {
+    let admin = KeyWith712Signer::random_admin(KeyType::Secp256k1)?.unwrap();
+    let session = KeyWith712Signer::random_session(KeyType::Secp256k1)?.unwrap();
+    upgrade_account_eagerly(env, &[admin.to_authorized()], &admin, AuthKind::Auth).await?;
+    TxContext {
+        expected: ExpectedOutcome::Pass,
+        authorization_keys: vec![&session],
+        calls: std::iter::once(calls::can_execute_all(env.fee_token, session.key_hash()))
+            .chain(limit.map(|limit| calls::daily_limit(env.fee_token, limit, session.key())))
+            .collect(),
+        key: Some(&admin),
+        ..Default::default()
+    }
+    .process(0, env)
+    .await?;
+
+    let mut config = env.config.clone();
+    config.sponsorship = sponsorship;
+    env.restart_relay(config).await?;
+    Ok(session)
+}
+
+/// A policy that sponsors calls to the fee token, within `per_user_wei`.
+fn sponsors_fee_token(env: &Environment, per_user_wei: U256) -> SponsorshipConfig {
+    SponsorshipConfig {
+        whitelisted_contracts: std::iter::once(env.fee_token).collect(),
+        ..limited(env, per_user_wei, U256::MAX)
+    }
+}
+
+/// Prepares a transfer of `amount` of the fee token to `to`, paid in the fee token.
+async fn prepare_fee_token_transfer(
+    env: &Environment,
+    key: &KeyWith712Signer,
+    to: Address,
+    amount: U256,
+) -> eyre::Result<PrepareCallsResponse> {
+    prepare_calls(env, key, vec![Call::transfer(env.fee_token, to, amount)]).await
+}
+
+/// Prepares `calls` under `key`, paid in the fee token.
+async fn prepare_calls(
+    env: &Environment,
+    key: &KeyWith712Signer,
+    calls: Vec<Call>,
+) -> eyre::Result<PrepareCallsResponse> {
+    Ok(env
+        .relay_endpoint
+        .prepare_calls(PrepareCallsParameters {
+            from: Some(env.eoa.address()),
+            calls,
+            chain_id: env.chain_id(),
+            key: Some(key.to_call_key()),
+            capabilities: PrepareCallsCapabilities {
+                meta: Meta { fee_payer: None, fee_token: Some(env.fee_token), nonce: None },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await?)
+}
+
+async fn fee_token_balance(env: &Environment, owner: Address) -> eyre::Result<U256> {
+    Ok(IERC20::IERC20Instance::new(env.fee_token, env.provider()).balanceOf(owner).call().await?)
+}
+
+/// Fails unless `result` was refused with `error`.
+fn assert_refused_with<T: std::fmt::Debug>(result: eyre::Result<T>, error: &str) {
+    let err = format!("{:?}", result.expect_err("refused"));
+    assert!(err.contains(error), "{err}");
+}
+
+const SESSION_LIMIT: U256 = U256::from_limbs([1_000, 0, 0, 0]);
+
+// The relay pays a sponsored fee, so a key may spend the whole of its limit: simulating it with a
+// fee the account never pays used to push it over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sponsored_session_key_spends_its_whole_limit() -> eyre::Result<()> {
+    let mut env = Environment::setup().await?;
+    let sponsorship = sponsors_fee_token(&env, U256::MAX);
+    let session = fee_token_session(&mut env, sponsorship, Some(SESSION_LIMIT)).await?;
+    let to = Address::random();
+    let before = fee_token_balance(&env, env.eoa.address()).await?;
+
+    let response = prepare_fee_token_transfer(&env, &session, to, SESSION_LIMIT).await?;
+    let intent = &response.context.quote().expect("a quote").ty().quotes[0].intent;
+    assert!(intent.total_payment_max_amount().is_zero());
+    assert!(intent.pre_payment_amount().is_zero(), "nothing in the quote can be charged");
+    land_prepared(&env, &session, response, Outcome::Succeeds).await?;
+
+    assert_eq!(fee_token_balance(&env, to).await?, SESSION_LIMIT);
+    assert_eq!(fee_token_balance(&env, env.eoa.address()).await?, before - SESSION_LIMIT);
+    Ok(())
+}
+
+// Unsponsored, the fee is real and counts against the limit, so the same send stays refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paying_session_key_cannot_spend_its_whole_limit() -> eyre::Result<()> {
+    let mut env = Environment::setup().await?;
+    let session = fee_token_session(&mut env, Default::default(), Some(SESSION_LIMIT)).await?;
+
+    let result = prepare_fee_token_transfer(&env, &session, Address::random(), SESSION_LIMIT).await;
+    assert_refused_with(result, "ExceededSpendLimit");
+    Ok(())
+}
+
+// A sponsored quote that simulates with the fee is built as before: the fee it would have
+// charged is still computed, and only the most it may charge is zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sponsored_quote_that_fits_with_the_fee_is_built_as_before() -> eyre::Result<()> {
+    let mut env = Environment::setup().await?;
+    let sponsorship = sponsors_fee_token(&env, U256::MAX);
+    let session = fee_token_session(&mut env, sponsorship, Some(SESSION_LIMIT)).await?;
+
+    let amount = SESSION_LIMIT / U256::from(2);
+    let response = prepare_fee_token_transfer(&env, &session, Address::random(), amount).await?;
+    let intent = &response.context.quote().expect("a quote").ty().quotes[0].intent;
+    assert!(intent.total_payment_max_amount().is_zero());
+    assert!(!intent.pre_payment_amount().is_zero(), "simulated with no fee");
+    land_prepared(&env, &session, response, Outcome::Succeeds).await?;
+    Ok(())
+}
+
+// When the calls fail on their own, that failure is what the caller hears, not the fee's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sponsored_send_whose_calls_fail_reports_their_error() -> eyre::Result<()> {
+    let mut env = Environment::setup().await?;
+    let sponsorship = sponsors_fee_token(&env, U256::MAX);
+    // No spend limit on the fee token, so any fee is refused before the calls run.
+    let session = fee_token_session(&mut env, sponsorship, None).await?;
+
+    // Pulls from an address that approved nothing.
+    let pull = Call::transfer_from(env.fee_token, Address::ZERO, env.eoa.address(), U256::from(1));
+    let result = prepare_calls(&env, &session, vec![pull]).await;
+    assert_refused_with(result, "InsufficientAllowance");
+    Ok(())
+}
+
+// A quote simulated without a fee is only good sponsored. When the quota cannot hold it, the
+// user is not offered it to pay: the send is refused, as a key that cannot pay its fee is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zero_fee_quote_the_quota_cannot_hold_is_refused() -> eyre::Result<()> {
+    let mut env = Environment::setup().await?;
+    let roomy = sponsors_fee_token(&env, U256::MAX);
+    let session = fee_token_session(&mut env, roomy, Some(SESSION_LIMIT)).await?;
+    let fits = prepare_fee_token_transfer(&env, &session, Address::random(), SESSION_LIMIT).await?;
+    assert!(charged(&fits).is_zero());
+    let digest = fits.context.quote().expect("a quote").ty().digest();
+    env.relay_handle.storage.release_sponsorship(digest, env.chain_id()).await?;
+
+    let mut config = env.config.clone();
+    // One wei passes the policy's check and fits no hold.
+    config.sponsorship = sponsors_fee_token(&env, U256::from(1));
+    env.restart_relay(config).await?;
+
+    let result = prepare_fee_token_transfer(&env, &session, Address::random(), SESSION_LIMIT).await;
+    assert_refused_with(result, "ExceededSpendLimit");
+    assert_eq!(held(&env).await?, U256::ZERO);
     Ok(())
 }

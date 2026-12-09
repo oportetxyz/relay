@@ -633,18 +633,46 @@ impl Relay {
                 };
 
         // Simulate the intent
-        let (asset_diffs, mut asset_deficits, gas_results) = orchestrator
-            .simulate_execute(
-                mock_from,
-                self.contracts().get_simulator_for_orchestrator(*orchestrator.address()),
-                &intent_to_sign,
-                self.inner.asset_info.clone(),
-                gas_validation_offset,
-                chain.sim_mode(),
-                context.calculate_asset_deficits,
-                chain.erc20_slots(),
-            )
-            .await?;
+        let simulate = async |intent: &Intent| {
+            orchestrator
+                .simulate_execute(
+                    mock_from,
+                    self.contracts().get_simulator_for_orchestrator(*orchestrator.address()),
+                    intent,
+                    self.inner.asset_info.clone(),
+                    gas_validation_offset,
+                    chain.sim_mode(),
+                    context.calculate_asset_deficits,
+                    chain.erc20_slots(),
+                )
+                .await
+        };
+        let mut simulated = simulate(&intent_to_sign).await;
+        // why: a sponsored intent goes on chain with no payment, so `pay` and any policy hook
+        // on it never run. A revert the simulated fee alone causes (a key's spend limit, a
+        // policy that pins no fee receiver) must not refuse it.
+        let reverted = matches!(
+            &simulated,
+            Err(RelayError::Intent(err)) if matches!(**err, IntentError::IntentRevert(_))
+        );
+        let zero_fee = reverted
+            && matches!(context.intent_kind, IntentKind::Single { sponsored: true })
+            && intent_to_sign.payer().is_zero();
+        if zero_fee {
+            intent_to_sign.set_payment(U256::ZERO);
+            let signature = mock_key
+                .sign_payload_hash(
+                    intent_to_sign
+                        .compute_eip712_data(orchestrator.versioned_contract(), chain.id())?
+                        .0,
+                )
+                .await
+                .map_err(RelayError::from)?;
+            intent_to_sign =
+                intent_to_sign.with_signature(context.key.wrap_signature(signature, prehash));
+            simulated = simulate(&intent_to_sign).await;
+        }
+        let (asset_diffs, mut asset_deficits, gas_results) = simulated?;
 
         let intrinsic_gas = approx_intrinsic_cost(
             &intent_to_sign.encode_execute(),
@@ -694,9 +722,16 @@ impl Relay {
         //
         // If the fee has already been specified (multichain inputs only), we only simulate to get
         // asset diffs. Otherwise, we simulate to get the fee.
-        let payment_amount = context.intent_kind.multi_input_fee().unwrap_or(
-            extra_payment + U256::from((payment_per_gas * gas_estimate.tx as f64).ceil()),
-        );
+        //
+        // A quote simulated with no fee charges none, whatever the caller does with it later:
+        // its simulation never proved the account can pay.
+        let payment_amount = if zero_fee {
+            U256::ZERO
+        } else {
+            context.intent_kind.multi_input_fee().unwrap_or(
+                extra_payment + U256::from((payment_per_gas * gas_estimate.tx as f64).ceil()),
+            )
+        };
         intent_to_sign.set_payment(payment_amount);
 
         // Find amount of fee token spent by this intent if payed by the user.
@@ -1246,7 +1281,7 @@ impl Relay {
                 undelegated_authorization: Some(account.signed_authorization.clone()),
                 key: IntentKey::EoaRootKey,
                 additional_authorization: None,
-                intent_kind: IntentKind::Single,
+                intent_kind: IntentKind::Single { sponsored: false },
                 state_overrides: Default::default(),
                 balance_overrides: Default::default(),
                 calculate_asset_deficits: false,
@@ -1366,7 +1401,7 @@ impl Relay {
 
         // We only apply client-supplied state overrides on intents on the destination chain
         let (state_overrides, balance_overrides) = match intent_kind {
-            IntentKind::Single | IntentKind::MultiOutput { .. } => {
+            IntentKind::Single { .. } | IntentKind::MultiOutput { .. } => {
                 (request.state_overrides.clone(), request.balance_overrides.clone())
             }
             _ => (Default::default(), Default::default()),
@@ -2002,7 +2037,14 @@ impl Relay {
         } else {
             // Otherwise, we try to simulate intent as single chain first.
             let mut quote_result = self
-                .build_single_chain_quote(request, identity, delegation_status, nonce, true)
+                .build_single_chain_quote(
+                    request,
+                    identity,
+                    delegation_status,
+                    nonce,
+                    true,
+                    sponsored,
+                )
                 .await?;
 
             // Relay-side gas sponsorship (Model A): zero the user's fee and drop the
@@ -2323,7 +2365,14 @@ impl Relay {
                 // `feeTokenDeficit` is a bit misleading.
                 let Some(quote) = single_chain_quote else {
                     return self
-                        .build_single_chain_quote(request, identity, delegation_status, nonce, true)
+                        .build_single_chain_quote(
+                            request,
+                            identity,
+                            delegation_status,
+                            nonce,
+                            true,
+                            false,
+                        )
                         .await
                         .map_err(Into::into);
                 };
@@ -2561,6 +2610,7 @@ impl Relay {
         delegation_status: &DelegationStatus,
         nonce: U256,
         calculate_asset_deficits: bool,
+        sponsored: bool,
     ) -> Result<(AssetDiffResponse, Quotes), RelayError> {
         let (asset_diffs, quote) = self
             .build_intent(
@@ -2568,7 +2618,7 @@ impl Relay {
                 identity,
                 delegation_status,
                 nonce,
-                IntentKind::Single,
+                IntentKind::Single { sponsored },
                 calculate_asset_deficits,
             )
             .await?;
@@ -2901,7 +2951,7 @@ impl Relay {
                 &fee_payer_identity,
                 &fee_payer_delegation_status,
                 fee_payer_nonce,
-                IntentKind::Single,
+                IntentKind::Single { sponsored: false },
                 false,
             )
             .await?;

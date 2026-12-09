@@ -312,7 +312,7 @@ impl<P: Provider> Orchestrator<P> {
             // Remove the fee from the required amount as to not confuse the user.
             let payer = if intent.payer().is_zero() { *intent.eoa() } else { intent.payer() };
             if payer == *intent.eoa() && asset == intent.payment_token() {
-                required -= U256::from(1);
+                required -= intent.total_payment_amount();
             }
 
             deficits.push(AssetDeficit {
