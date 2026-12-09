@@ -256,7 +256,11 @@ impl SignedCalls for SignedCall {
 #[derive(Debug, Clone)]
 pub enum IntentKind {
     /// Single chain intent.
-    Single,
+    Single {
+        /// The relay pays the fee, so a simulation that reverts with the simulated fee is
+        /// retried with none, and a quote from that retry charges nothing.
+        sponsored: bool,
+    },
     /// Output of a multi chain intent.
     MultiOutput {
         /// The leaf index in the merkle tree.
@@ -279,7 +283,7 @@ pub enum IntentKind {
 impl IntentKind {
     /// Returns `true` if this is [`IntentKind::Single`].
     pub fn is_single(&self) -> bool {
-        matches!(self, IntentKind::Single)
+        matches!(self, IntentKind::Single { .. })
     }
 
     /// Returns `true` if this is [`IntentKind::MultiOutput`].
@@ -325,7 +329,7 @@ impl IntentKind {
                 Ok(MerkleLeafInfo { total: *leaf_index + 1, index: *leaf_index })
             }
             IntentKind::MultiInput { leaf_info, .. } => Ok(*leaf_info),
-            IntentKind::Single => Err(IntentError::from(MerkleError::LeafHashError(
+            IntentKind::Single { .. } => Err(IntentError::from(MerkleError::LeafHashError(
                 "Cannot build merkle tree for single chain intent".to_string(),
             ))),
         }

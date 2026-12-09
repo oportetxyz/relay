@@ -312,7 +312,7 @@ impl<P: Provider> Orchestrator<P> {
             // Remove the fee from the required amount as to not confuse the user.
             let payer = if intent.payer().is_zero() { *intent.eoa() } else { intent.payer() };
             if payer == *intent.eoa() && asset == intent.payment_token() {
-                required -= U256::from(1);
+                required -= intent.total_payment_amount();
             }
 
             deficits.push(AssetDeficit {
@@ -345,7 +345,11 @@ impl<P: Provider> Orchestrator<P> {
 
         // Remove the fee from the asset diff payer as to not confuse the user.
         let payer = if intent.payer().is_zero() { *intent.eoa() } else { intent.payer() };
-        asset_diffs.remove_payer_fee(payer, intent.payment_token().into(), U256::from(1));
+        asset_diffs.remove_payer_fee(
+            payer,
+            intent.payment_token().into(),
+            intent.total_payment_amount(),
+        );
 
         Ok(asset_diffs)
     }
