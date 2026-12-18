@@ -4,7 +4,7 @@
 
 use crate::{
     asset::AssetInfoServiceHandle,
-    constants::{COLD_SSTORE_GAS_BUFFER, ESCROW_SALT_LENGTH, P256_GAS_BUFFER},
+    constants::{ESCROW_SALT_LENGTH, P256_GAS_BUFFER},
     error::{IntentError, StorageError},
     estimation::fees::approx_intrinsic_cost,
     provider::ProviderExt,
@@ -621,13 +621,14 @@ impl Relay {
                 intent_to_sign.with_signature(context.key.wrap_signature(signature, prehash));
         };
 
+        let gas_schedule = chain.gas_schedule();
         let gas_validation_offset =
             // Account for gas variation in P256 sig verification.
             if context.key.key_type().is_secp256k1() { U256::ZERO } else { P256_GAS_BUFFER }
                 // Account for the case when we change zero fee token balance to non-zero, thus skipping a cold storage write
                 // We're adding 1 wei to the balance in build_simulation_overrides, so it will be non-zero if fee_token_balance is zero
                 + if fee_token_balance.is_zero() && !context.fee_token.is_zero() {
-                    COLD_SSTORE_GAS_BUFFER
+                    U256::from(gas_schedule.new_slot_surcharge)
                 } else {
                     U256::ZERO
                 };
@@ -681,7 +682,11 @@ impl Relay {
 
         let intrinsic_gas = approx_intrinsic_cost(
             &intent_to_sign.encode_execute(),
-            context.undelegated_authorization.is_some(),
+            if context.undelegated_authorization.is_some() {
+                gas_schedule.empty_authority
+            } else {
+                0
+            },
         );
 
         let mut gas_estimate = GasEstimate::from_combined_gas(

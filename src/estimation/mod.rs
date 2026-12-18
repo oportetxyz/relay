@@ -6,6 +6,7 @@
 //! - **Quote Generation**: Building complete quotes with all pricing information
 
 pub mod fees;
+pub mod gas_schedule;
 
 pub mod arb;
 pub mod op;

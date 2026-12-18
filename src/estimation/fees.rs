@@ -6,30 +6,22 @@
 //! - Token price conversions
 //! - Payment amount calculation
 
-use alloy::eips::eip7702::constants::PER_EMPTY_ACCOUNT_COST;
-
 /// Approximates the intrinsic gas cost for a transaction.
 ///
 /// This function calculates the base cost of a transaction including:
 /// - Base transaction cost (21000 gas)
 /// - Calldata cost (16 gas per byte, regardless of value)
-/// - Optional EIP-7702 authorization cost
+/// - `auth_cost`, the cost of the transaction's EIP-7702 authorization (0 without one)
 ///
 ///
 /// # Returns
 /// The estimated intrinsic gas cost in gas units
 ///
 /// # Note
-/// This is an overestimate as it doesn't account for gas refunds in EIP-7702,
-/// and assumes all calldata bytes cost 16 gas (actual cost is 4 for zero bytes on Ethereum).
-pub fn approx_intrinsic_cost(input: &[u8], has_auth: bool) -> u64 {
-    // for 7702 designations there is an additional gas charge
-    //
-    // note: this is not entirely accurate, as there is also a gas refund in 7702, but at this
-    // point it is not possible to compute the gas refund, so it is an overestimate, as we also
-    // need to charge for the account being presumed empty.
-    let auth_cost = if has_auth { PER_EMPTY_ACCOUNT_COST } else { 0 };
-
+/// This is an overestimate: `auth_cost` is the cost for an empty authority (see
+/// [`GasSchedule::empty_authority`](crate::estimation::gas_schedule::GasSchedule)), and all
+/// calldata bytes are assumed to cost 16 gas (actual cost is 4 for zero bytes on Ethereum).
+pub fn approx_intrinsic_cost(input: &[u8], auth_cost: u64) -> u64 {
     // We just assume gas cost to cost 16 gas per token to eliminate fluctuations in gas estimates
     // due to calldata values changing. A more robust approach here is either only doing an
     // upperbound for calldata ranges that will change and doing a more accurate estimate for
@@ -49,31 +41,28 @@ mod tests {
     #[test]
     fn test_approx_intrinsic_cost_without_auth() {
         // Test with empty calldata and no auth
-        assert_eq!(approx_intrinsic_cost(&[], false), 21000);
+        assert_eq!(approx_intrinsic_cost(&[], 0), 21000);
 
         // Test with some calldata and no auth
         let calldata = vec![0u8; 100];
-        assert_eq!(approx_intrinsic_cost(&calldata, false), 21000 + 100 * 16);
+        assert_eq!(approx_intrinsic_cost(&calldata, 0), 21000 + 100 * 16);
     }
 
     #[test]
     fn test_approx_intrinsic_cost_with_auth() {
         // Test with empty calldata and auth
-        assert_eq!(approx_intrinsic_cost(&[], true), 21000 + PER_EMPTY_ACCOUNT_COST);
+        assert_eq!(approx_intrinsic_cost(&[], 235_606), 21000 + 235_606);
 
         // Test with some calldata and auth
         let calldata = vec![0u8; 100];
-        assert_eq!(
-            approx_intrinsic_cost(&calldata, true),
-            21000 + PER_EMPTY_ACCOUNT_COST + 100 * 16
-        );
+        assert_eq!(approx_intrinsic_cost(&calldata, 25_000), 21000 + 25_000 + 100 * 16);
     }
 
     #[test]
     fn test_approx_intrinsic_cost_large_calldata() {
         // Test with large calldata
         let calldata = vec![0xff; 1000];
-        assert_eq!(approx_intrinsic_cost(&calldata, false), 21000 + 1000 * 16);
+        assert_eq!(approx_intrinsic_cost(&calldata, 0), 21000 + 1000 * 16);
     }
 
     // feehistory response public bsc endpoint <https://bsc-dataseed.bnbchain.org>

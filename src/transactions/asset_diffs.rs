@@ -13,7 +13,7 @@ use crate::{
     transactions::{RelayTransaction, RelayTransactionKind},
     types::{
         Asset, AssetDiffs, Call, IERC20, Intent, OrchestratorContract::IntentExecuted, SignedCall,
-        rpc::BundleId, simulation_assets::AssetDiffsBuilder,
+        rpc::BundleId, simulation_assets::AssetDiffsBuilder, simulator::is_eth_transfer_log,
     },
 };
 use alloy::{
@@ -286,7 +286,11 @@ pub async fn landed_asset_diffs<P: Provider>(
 
     let builder = match kind {
         LandedKind::Plain(native) => {
-            let mut builder = AssetDiffsBuilder::from_logs(&receipt_logs(receipt));
+            let logs = receipt_logs(receipt);
+            let mut builder = AssetDiffsBuilder::from_logs(&logs);
+            // why: on a chain with EIP-7708 the receipt already logs every ETH transfer, and
+            // recording the decoded sends as well would count each one twice.
+            let native = if logs.iter().any(is_eth_transfer_log) { Vec::new() } else { native };
             for NativeSend { from, to, value } in native {
                 builder.record_erc20(
                     SIMULATEV1_NATIVE_ADDRESS.into(),
