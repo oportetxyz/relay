@@ -10,11 +10,6 @@ use std::time::Duration;
 /// bet.
 pub const P256_GAS_BUFFER: U256 = uint!(10_000_U256);
 
-/// Extra buffer accounting for the cost of a cold storage write.
-///
-/// 20_000 - 2900 gas
-pub const COLD_SSTORE_GAS_BUFFER: U256 = uint!(17_100_U256);
-
 /// Extra buffer added to Intent gas estimates to cover execution overhead
 /// and ensure sufficient gas is provided.
 pub const INTENT_GAS_BUFFER: u64 = 0;
@@ -47,6 +42,9 @@ pub const ESCROW_SALT_LENGTH: usize = 12;
 /// Address used by eth_simulateV1 to identify ETH transfers as ERC20 transfer events.
 pub const SIMULATEV1_NATIVE_ADDRESS: Address =
     address!("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+
+/// Address chains with EIP-7708 emit ETH transfer logs from, as ERC20 `Transfer` events.
+pub const ETH_TRANSFER_LOG_ADDRESS: Address = alloy::eips::eip4788::SYSTEM_ADDRESS;
 
 /// The default porto base url
 pub const DEFAULT_PORTO_BASE_URL: &str = "id.porto.sh";

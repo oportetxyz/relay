@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::{
     config::{QuoteConfig, SimMode},
-    constants::SIMULATEV1_NATIVE_ADDRESS,
+    constants::{ETH_TRANSFER_LOG_ADDRESS, SIMULATEV1_NATIVE_ADDRESS},
     error::{ContractErrors::ContractErrorsErrors, IntentError, RelayError},
     types::{
         Asset, AssetType, Erc20Slots, IERC20, Intent, generate_cast_call_command,
@@ -12,6 +12,7 @@ use crate::{
     },
 };
 use alloy::{
+    eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA,
     primitives::{Address, B256, BlockNumber, Bytes, Log, U256},
     providers::{
         MULTICALL3_ADDRESS, Provider,
@@ -180,8 +181,10 @@ impl<P: Provider> SimulatorContract<P> {
         };
 
         // Wrap the simulator call in multicall3's tryBlockAndAggregate to get the block number
-        let tx_request =
-            TransactionRequest::default().from(mock_from).to(MULTICALL3_ADDRESS).input(
+        let tx_request = TransactionRequest::default()
+            .from(mock_from)
+            .to(MULTICALL3_ADDRESS)
+            .input(
                 tryBlockAndAggregateCall {
                     requireSuccess: false,
                     calls: vec![Call {
@@ -191,7 +194,13 @@ impl<P: Provider> SimulatorContract<P> {
                 }
                 .abi_encode()
                 .into(),
-            );
+            )
+            // why: under EIP-8037 the gas above the EIP-7825 cap goes to a state-gas reservoir
+            // that the Orchestrator's gas-limited self call and `gasleft()` do not see. A
+            // simulation with the node's default gas would then measure a `combinedGas` without
+            // the intent's state gas, and the relayed transaction, which stays under the cap and
+            // has no reservoir, would run out of gas.
+            .gas_limit(MAX_TX_GAS_LIMIT_OSAKA);
 
         // Use `eth_simulateV1` if `sim_mode` allows it and we don't need to calculate asset
         // deficits
@@ -237,10 +246,13 @@ impl<P: Provider> SimulatorContract<P> {
             return Err(IntentError::intent_revert(simulation_result.unwrap_err()).into());
         };
 
+        let mut logs: Vec<Log> = result.logs.into_iter().map(|l| l.into_inner()).collect();
+        drop_synthetic_eth_logs(&mut logs);
+
         Ok(SimulationExecutionResult {
             gas,
             calls: Vec::new(),
-            logs: result.logs.into_iter().map(|l| l.into_inner()).collect(),
+            logs,
             tx_request: tx_request.clone(),
             block_number,
             asset_deficits: HashMap::new(),
@@ -578,5 +590,129 @@ pub fn collect_calls_and_logs_from_frame(root_frame: CallFrame) -> (Vec<CallFram
         calls.push(frame);
     }
 
+    drop_synthetic_eth_logs(&mut logs);
+
     (calls, logs)
+}
+
+/// Whether `log` is an EIP-7708 ETH transfer log, which the chain emits itself.
+pub fn is_eth_transfer_log(log: &Log) -> bool {
+    log.address == ETH_TRANSFER_LOG_ADDRESS
+        && log.topics().first() == Some(&IERC20::Transfer::SIGNATURE_HASH)
+}
+
+/// Drops the `0xee..ee` ETH transfer logs added from traces or by `eth_simulateV1`'s
+/// `traceTransfers` when the chain logged the same transfers itself.
+///
+/// why: a chain with EIP-7708 logs every ETH transfer, and keeping both would count each one
+/// twice. Deciding per log set needs no fork detection: a chain without EIP-7708 never emits
+/// [`ETH_TRANSFER_LOG_ADDRESS`] logs, and an execution that moved no ETH has neither kind.
+pub fn drop_synthetic_eth_logs(logs: &mut Vec<Log>) {
+    if logs.iter().any(is_eth_transfer_log) {
+        logs.retain(|log| log.address != SIMULATEV1_NATIVE_ADDRESS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        AssetDiffs, AssetMetadata, AssetWithInfo, simulation_assets::AssetDiffsBuilder,
+    };
+    use alloy::rpc::types::trace::geth::CallLogFrame;
+
+    const ONE_ETH: u128 = 1_000_000_000_000_000_000;
+
+    /// A call that sends 1 ETH from `from` to `to`, logging it the way a chain with EIP-7708 does
+    /// when `chain_logs_eth` is set.
+    fn eth_send(from: Address, to: Address, chain_logs_eth: bool) -> CallFrame {
+        let logs = chain_logs_eth
+            .then(|| CallLogFrame {
+                address: Some(ETH_TRANSFER_LOG_ADDRESS),
+                topics: Some(vec![
+                    IERC20::Transfer::SIGNATURE_HASH,
+                    from.into_word(),
+                    to.into_word(),
+                ]),
+                data: Some(U256::from(ONE_ETH).abi_encode().into()),
+                ..Default::default()
+            })
+            .into_iter()
+            .collect();
+
+        CallFrame {
+            from,
+            to: Some(to),
+            value: Some(U256::from(ONE_ETH)),
+            typ: "CALL".to_string(),
+            logs,
+            ..Default::default()
+        }
+    }
+
+    fn native_diffs(frame: CallFrame) -> AssetDiffs {
+        let (_, logs) = collect_calls_and_logs_from_frame(frame);
+        let builder = AssetDiffsBuilder::from_logs(&logs);
+        assert_eq!(builder.seen_assets().collect::<Vec<_>>(), vec![&Asset::Native]);
+        builder.build(
+            [(
+                Asset::Native,
+                AssetWithInfo {
+                    asset: Asset::Native,
+                    metadata: AssetMetadata {
+                        name: None,
+                        symbol: None,
+                        decimals: Some(18),
+                        uri: None,
+                    },
+                },
+            )]
+            .into_iter()
+            .collect(),
+            Default::default(),
+        )
+    }
+
+    fn received(diffs: &AssetDiffs, account: Address) -> U256 {
+        diffs
+            .0
+            .iter()
+            .filter(|(eoa, _)| *eoa == account)
+            .flat_map(|(_, diffs)| diffs)
+            .map(|diff| diff.value)
+            .sum()
+    }
+
+    #[test]
+    fn eth_send_counts_once_when_the_chain_logs_it() {
+        let (from, to) = (Address::random(), Address::random());
+        assert_eq!(received(&native_diffs(eth_send(from, to, true)), to), U256::from(ONE_ETH));
+    }
+
+    #[test]
+    fn eth_send_counts_once_from_the_trace_when_the_chain_does_not_log_it() {
+        let (from, to) = (Address::random(), Address::random());
+        assert_eq!(received(&native_diffs(eth_send(from, to, false)), to), U256::from(ONE_ETH));
+    }
+
+    #[test]
+    fn simulate_v1_logs_keep_one_copy_of_each_eth_transfer() {
+        let (from, to) = (Address::random(), Address::random());
+        let transfer = |address| {
+            Log::new_unchecked(
+                address,
+                vec![IERC20::Transfer::SIGNATURE_HASH, from.into_word(), to.into_word()],
+                U256::from(ONE_ETH).abi_encode().into(),
+            )
+        };
+
+        let mut both =
+            vec![transfer(SIMULATEV1_NATIVE_ADDRESS), transfer(ETH_TRANSFER_LOG_ADDRESS)];
+        drop_synthetic_eth_logs(&mut both);
+        assert_eq!(both, vec![transfer(ETH_TRANSFER_LOG_ADDRESS)]);
+
+        let mut synthetic_only = vec![transfer(SIMULATEV1_NATIVE_ADDRESS)];
+        drop_synthetic_eth_logs(&mut synthetic_only);
+        assert_eq!(synthetic_only, vec![transfer(SIMULATEV1_NATIVE_ADDRESS)]);
+    }
 }

@@ -20,6 +20,7 @@ use crate::{
     config::{FeeConfig, L1Fee, RelayConfig, SimMode, TransactionServiceConfig},
     constants::DEFAULT_POLL_INTERVAL,
     error::RelayError,
+    estimation::gas_schedule::{GasSchedule, GasScheduleHandle},
     interop::SettlementError,
     liquidity::{
         LiquidityTracker, RebalanceService,
@@ -61,6 +62,8 @@ pub struct Chain {
     settler_address: Option<Address>,
     /// ERC20 balance storage slots
     erc20_slots: Erc20Slots,
+    /// Gas costs measured from the chain, refreshed in the background.
+    gas_schedule: GasScheduleHandle,
 }
 
 impl Chain {
@@ -138,6 +141,11 @@ impl Chain {
     /// Returns the ERC20 slots for this chain.
     pub fn erc20_slots(&self) -> &Erc20Slots {
         &self.erc20_slots
+    }
+
+    /// Returns the chain's latest measured [`GasSchedule`].
+    pub fn gas_schedule(&self) -> GasSchedule {
+        self.gas_schedule.get()
     }
 
     /// Builds state overrides for intent simulation.
@@ -262,6 +270,7 @@ impl Chains {
                 )
                 .await?;
                 let erc20_slots = Erc20Slots::new(provider.clone(), &desc.assets).await?;
+                let gas_schedule = GasScheduleHandle::start(provider.clone(), chain.id()).await;
                 let (service, handle) = TransactionService::new(
                     provider.clone(),
                     desc.flashblocks.as_ref(),
@@ -294,6 +303,7 @@ impl Chains {
                         signers: chain_signers,
                         settler_address: desc.settler_address,
                         erc20_slots,
+                        gas_schedule,
                     },
                 ))
             }))

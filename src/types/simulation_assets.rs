@@ -2,7 +2,7 @@
 
 use crate::{
     chains::Chains,
-    constants::SIMULATEV1_NATIVE_ADDRESS,
+    constants::{ETH_TRANSFER_LOG_ADDRESS, SIMULATEV1_NATIVE_ADDRESS},
     error::{AssetError, RelayError, StorageError},
     price::{PriceOracle, calculate_usd_value},
     storage::StorageApi,
@@ -189,13 +189,10 @@ pub enum Asset {
 impl Asset {
     /// Infers the asset type from the given address.
     ///
-    /// If the address is address 0 or `0xEeE..eEe` it is native, otherwise it is a token.
+    /// If the address is address 0, `0xEeE..eEe` or the EIP-7708 log address it is native,
+    /// otherwise it is a token.
     pub fn infer_from_address(address: Address) -> Self {
-        if address.is_zero() || address == SIMULATEV1_NATIVE_ADDRESS {
-            Self::native()
-        } else {
-            Self::token(address)
-        }
+        address.into()
     }
 
     /// Create a native asset.
@@ -235,9 +232,12 @@ impl Asset {
 
 impl From<Address> for Asset {
     fn from(asset: Address) -> Self {
-        // 0xee..ee is how `eth_simulateV1` represents the native asset, and 0x00..00 is how we
-        // represent the native asset.
-        if asset == SIMULATEV1_NATIVE_ADDRESS || asset == Address::ZERO {
+        // 0xee..ee is how `eth_simulateV1` represents the native asset, 0xff..fe the address
+        // EIP-7708 ETH transfer logs come from, and 0x00..00 is how we represent the native asset.
+        if asset == SIMULATEV1_NATIVE_ADDRESS
+            || asset == ETH_TRANSFER_LOG_ADDRESS
+            || asset == Address::ZERO
+        {
             Asset::Native
         } else {
             Asset::Token(asset)
