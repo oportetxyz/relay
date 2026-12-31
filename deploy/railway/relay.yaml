@@ -46,9 +46,12 @@ quote:
   # Price drift inside 30s is absorbed by the quote's fee headroom: alloy's
   # default EIP-1559 estimator prices max_fee at 2x basefee + priority.
   ttl: 30
-  # 180s: 3x the 60s CoinGecko poll - survives one failed poll on last-good,
-  # fail-closes after ~2 consecutive failures (worst-case stale price ~2.5min).
-  rateTtl: 180
+  # 3h. Prices are fetched every 5 min from CoinGecko, and from DefiLlama for any
+  # coin CoinGecko does not price, so this only counts when both are down. A fee
+  # priced off by a few percent beats refusing every quote, sponsored ones
+  # included: on 2026-12-31 CoinGecko refused calls for 1h40 (monthly credits
+  # spent) and at 180s no intent could be quoted.
+  rateTtl: 10800
 
 # Gas-sponsorship policy (Model A: an approved intent's fee is zeroed and the
 # funder pays gas). Mainnet is GATED: every sponsored call needs a verified

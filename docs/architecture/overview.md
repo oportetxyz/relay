@@ -121,6 +121,7 @@ Fetches token prices for fee conversion and payment processing.
 **Components**:
 - **`oracle.rs`** - Main oracle coordination
 - **`fetchers/coingecko.rs`** - CoinGecko price fetching
+- **`fetchers/defillama.rs`** - Prices for the coins CoinGecko does not return
 - **`metrics.rs`** - Price oracle metrics
 
 **Price flow**:

@@ -1029,16 +1029,21 @@ impl Signer {
         let threshold = self.config.signer_stall_threshold;
         let interval = (threshold / 6).clamp(Duration::from_millis(200), Duration::from_secs(30));
         let mut tracker = StallTracker::default();
+        let mut last_seen = None;
 
         loop {
             tokio::time::sleep(interval).await;
-            let chain_nonce = match self.provider.get_transaction_count(self.address()).await {
-                Ok(nonce) => nonce,
-                Err(err) => {
-                    debug!(signer = %self.address(), chain_id = %self.chain_id, %err, "failed to read the nonce for the stall check");
-                    continue;
-                }
+            let chain_nonce = match settled_nonce(last_seen, *self.nonce.lock().await) {
+                Some(nonce) => nonce,
+                None => match self.provider.get_transaction_count(self.address()).await {
+                    Ok(nonce) => nonce,
+                    Err(err) => {
+                        debug!(signer = %self.address(), chain_id = %self.chain_id, %err, "failed to read the nonce for the stall check");
+                        continue;
+                    }
+                },
             };
+            last_seen = Some(chain_nonce);
             let local_nonce = *self.nonce.lock().await;
             let stuck_for = tracker.observe(chain_nonce, local_nonce > chain_nonce, Instant::now());
             let stalled = stuck_for >= threshold;
@@ -1671,6 +1676,13 @@ impl StallTracker {
     }
 }
 
+/// The chain nonce when it is known without a read: a chain nonce never goes back, so one already
+/// at the local nonce means nothing is in flight. Each read is a paid call per signer and chain,
+/// and signers are idle most of the day.
+fn settled_nonce(last_seen: Option<u64>, local_nonce: u64) -> Option<u64> {
+    last_seen.filter(|seen| *seen >= local_nonce)
+}
+
 /// Rounds of filling a nonce gap before giving up, each about 10 blocks long.
 const GAP_CLOSE_ROUNDS: u32 = 10;
 
@@ -1844,6 +1856,15 @@ mod tests {
         assert_eq!(tracker.observe(19, false, at(400)), Duration::ZERO);
         assert_eq!(tracker.observe(19, false, at(800)), Duration::ZERO);
         assert_eq!(tracker.observe(19, true, at(810)), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_chain_nonce_is_read_only_with_work_in_flight() {
+        assert_eq!(settled_nonce(None, 18), None);
+        assert_eq!(settled_nonce(Some(18), 18), Some(18));
+        // Someone else sent with the same key, so the chain is ahead.
+        assert_eq!(settled_nonce(Some(20), 18), Some(20));
+        assert_eq!(settled_nonce(Some(18), 19), None);
     }
 
     #[test]
